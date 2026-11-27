@@ -18920,6 +18920,37 @@ if supports_move_mouse || show_detection_tuning {
             }
         }
         });
+        if right_drag_lock_scroll
+            || ui.ctx().dragged_id().is_some()
+            || egui::DragAndDrop::has_any_payload(ui.ctx())
+        {
+            let hover_rect = macro_panel_scroll_output
+                .inner_rect
+                .expand2(egui::vec2(16.0, 0.0));
+            let wheel_dy = ui.ctx().input(|i| {
+                let ptr = i.pointer.latest_pos().or(i.pointer.interact_pos());
+                if ptr.is_some_and(|p| hover_rect.contains(p)) && i.smooth_scroll_delta.y != 0.0 {
+                    Some(i.smooth_scroll_delta.y)
+                } else {
+                    None
+                }
+            });
+            if let Some(dy) = wheel_dy {
+                let max_y = (macro_panel_scroll_output.content_size.y
+                    - macro_panel_scroll_output.inner_rect.height())
+                .max(0.0);
+                let prev_y = macro_panel_scroll_output.state.offset.y;
+                let next_y = (prev_y - dy).clamp(0.0, max_y);
+                if (next_y - prev_y).abs() > 0.0 {
+                    macro_panel_scroll_output.state.offset.y = next_y;
+                    macro_panel_scroll_output
+                        .state
+                        .store(ui.ctx(), macro_panel_scroll_output.id);
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
         if let Some(scroll_delta) = ui
             .ctx()
             .data_mut(|data| data.remove_temp::<f32>(egui::Id::new("macro-action-popup-scroll")))
