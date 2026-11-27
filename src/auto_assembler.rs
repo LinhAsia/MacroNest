@@ -1704,99 +1704,55 @@ fn assemble_cvtsi2ss(operands: &str) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 
-fn assemble_movups(operands: &str) -> Result<Option<Vec<u8>>, String> {
+fn assemble_sse_mem(prefix: Option<u8>, store_op: u8, load_op: u8, operands: &str) -> Result<Option<Vec<u8>>, String> {
     let (dst, src) = match operands.split_once(',') {
         Some((d, s)) => (d.trim(), s.trim()),
         None => return Ok(None),
     };
-
-    // movups [mem], xmm -> 0F 11 /r
-    if let Some(mem) = parse_memory_operand(dst) {
-        if let Some(xmm) = parse_xmm(src) {
-            let (modrm, sib, disp_bytes) = encode_mem_op(xmm, &mem);
-            let mut bytes = vec![0x0F, 0x11, modrm];
-            if let Some(s) = sib {
-                bytes.push(s);
-            }
-            bytes.extend_from_slice(&disp_bytes);
-            return Ok(Some(bytes));
+    let emit = |xmm: u8, mem: &MemOp, opcode: u8| -> Vec<u8> {
+        let (modrm, sib, disp_bytes) = encode_mem_op(xmm, mem);
+        let rex_r = if xmm >= 8 { 4 } else { 0 };
+        let rex_x = if mem.index.is_some_and(|(idx, _)| idx >= 8) { 2 } else { 0 };
+        let rex_b = if mem.base >= 8 { 1 } else { 0 };
+        let mut bytes = Vec::with_capacity(10);
+        if let Some(p) = prefix {
+            bytes.push(p);
         }
-    }
-
-    // movups xmm, [mem] -> 0F 10 /r
-    if let Some(xmm) = parse_xmm(dst) {
-        if let Some(mem) = parse_memory_operand(src) {
-            let (modrm, sib, disp_bytes) = encode_mem_op(xmm, &mem);
-            let mut bytes = vec![0x0F, 0x10, modrm];
-            if let Some(s) = sib {
-                bytes.push(s);
-            }
-            bytes.extend_from_slice(&disp_bytes);
-            return Ok(Some(bytes));
+        if (rex_r | rex_x | rex_b) != 0 {
+            bytes.push(0x40 | rex_r | rex_x | rex_b);
         }
+        bytes.push(0x0F);
+        bytes.push(opcode);
+        bytes.push(modrm);
+        if let Some(s) = sib {
+            bytes.push(s);
+        }
+        bytes.extend_from_slice(&disp_bytes);
+        bytes
+    };
+    if let Some(mem) = parse_memory_operand(dst)
+        && let Some(xmm) = parse_xmm(src)
+    {
+        return Ok(Some(emit(xmm, &mem, store_op)));
     }
-
+    if let Some(xmm) = parse_xmm(dst)
+        && let Some(mem) = parse_memory_operand(src)
+    {
+        return Ok(Some(emit(xmm, &mem, load_op)));
+    }
     Ok(None)
+}
+
+fn assemble_movups(operands: &str) -> Result<Option<Vec<u8>>, String> {
+    assemble_sse_mem(None, 0x11, 0x10, operands)
 }
 
 fn assemble_movss(operands: &str) -> Result<Option<Vec<u8>>, String> {
-    let (dst, src) = match operands.split_once(',') {
-        Some((d, s)) => (d.trim(), s.trim()),
-        None => return Ok(None),
-    };
-    if let Some(mem) = parse_memory_operand(dst) {
-        if let Some(xmm) = parse_xmm(src) {
-            let (modrm, sib, disp_bytes) = encode_mem_op(xmm, &mem);
-            let mut bytes = vec![0xF3, 0x0F, 0x11, modrm];
-            if let Some(s) = sib {
-                bytes.push(s);
-            }
-            bytes.extend_from_slice(&disp_bytes);
-            return Ok(Some(bytes));
-        }
-    }
-    if let Some(xmm) = parse_xmm(dst) {
-        if let Some(mem) = parse_memory_operand(src) {
-            let (modrm, sib, disp_bytes) = encode_mem_op(xmm, &mem);
-            let mut bytes = vec![0xF3, 0x0F, 0x10, modrm];
-            if let Some(s) = sib {
-                bytes.push(s);
-            }
-            bytes.extend_from_slice(&disp_bytes);
-            return Ok(Some(bytes));
-        }
-    }
-    Ok(None)
+    assemble_sse_mem(Some(0xF3), 0x11, 0x10, operands)
 }
 
 fn assemble_movsd(operands: &str) -> Result<Option<Vec<u8>>, String> {
-    let (dst, src) = match operands.split_once(',') {
-        Some((d, s)) => (d.trim(), s.trim()),
-        None => return Ok(None),
-    };
-    if let Some(mem) = parse_memory_operand(dst) {
-        if let Some(xmm) = parse_xmm(src) {
-            let (modrm, sib, disp_bytes) = encode_mem_op(xmm, &mem);
-            let mut bytes = vec![0xF2, 0x0F, 0x11, modrm];
-            if let Some(s) = sib {
-                bytes.push(s);
-            }
-            bytes.extend_from_slice(&disp_bytes);
-            return Ok(Some(bytes));
-        }
-    }
-    if let Some(xmm) = parse_xmm(dst) {
-        if let Some(mem) = parse_memory_operand(src) {
-            let (modrm, sib, disp_bytes) = encode_mem_op(xmm, &mem);
-            let mut bytes = vec![0xF2, 0x0F, 0x10, modrm];
-            if let Some(s) = sib {
-                bytes.push(s);
-            }
-            bytes.extend_from_slice(&disp_bytes);
-            return Ok(Some(bytes));
-        }
-    }
-    Ok(None)
+    assemble_sse_mem(Some(0xF2), 0x11, 0x10, operands)
 }
 
 fn assemble_vex_mov(op_store: u8, op_load: u8, pp: u8, operands: &str) -> Result<Option<Vec<u8>>, String> {
@@ -2735,6 +2691,14 @@ movss [rbx+84h],xmm6
             let parsed = parse_statement(stmt_str).unwrap();
             assert!(parsed.is_some(), "Failed parsing statement: {stmt_str}");
         }
+    }
+
+    #[test]
+    fn test_movss_high_xmm_emits_rex_prefix() {
+        let bytes = assemble_x64_instruction("movss xmm9,[rsi+3D0h]")
+            .unwrap()
+            .expect("movss xmm9,[rsi+3D0h] should assemble");
+        assert_eq!(bytes, vec![0xF3, 0x44, 0x0F, 0x10, 0x8E, 0xD0, 0x03, 0x00, 0x00]);
     }
 
     #[test]
