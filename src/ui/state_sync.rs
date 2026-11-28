@@ -53,6 +53,7 @@ impl CrosshairApp {
         self.sync_quick_ocr_config();
         self.sync_quick_key_sound_config();
         self.sync_quick_fps_overlay_config();
+        self.sync_quick_mouse_mirror_config();
         self.sync_vietnamese_input_enabled();
         self.sync_macro_master_hotkey();
         self.startup_overlay_sync_pending = false;
@@ -478,6 +479,42 @@ impl CrosshairApp {
                 offset_y: config.9,
                 custom_x: config.10,
                 custom_y: config.11,
+            },
+        );
+    }
+
+    pub(crate) fn sync_quick_mouse_mirror_config(&mut self) {
+        let config = (
+            self.state.quick_mouse_mirror_enabled,
+            self.state.quick_mouse_mirror_hotkey.clone(),
+            self.state.quick_mouse_mirror_source_window.clone(),
+            self.state.quick_mouse_mirror_target_windows.clone(),
+            self.state.quick_mouse_mirror_auto_same_title,
+            self.state.quick_mouse_mirror_scale_coords,
+            self.state.quick_mouse_mirror_hover,
+            self.state.quick_mouse_mirror_right_middle,
+            self.state.quick_mouse_mirror_scroll,
+            self.state.quick_mouse_mirror_keyboard,
+            self.state.quick_mouse_mirror_require_source_focus,
+            self.state.quick_mouse_mirror_move_interval_ms,
+        );
+        Self::sync_overlay_command_with_state_if_changed(
+            &self.overlay_tx,
+            config,
+            &mut self.last_synced_quick_mouse_mirror_config,
+            |config| OverlayCommand::UpdateQuickMouseMirrorConfig {
+                enabled: config.0,
+                hotkey: config.1.clone(),
+                source_window: config.2.clone(),
+                target_windows: config.3.clone(),
+                auto_same_title: config.4,
+                scale_coords: config.5,
+                mirror_hover: config.6,
+                mirror_right_middle: config.7,
+                mirror_scroll: config.8,
+                mirror_keyboard: config.9,
+                require_source_focus: config.10,
+                move_interval_ms: config.11,
             },
         );
     }

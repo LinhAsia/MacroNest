@@ -83,6 +83,10 @@ fn default_quick_fps_overlay_custom_y() -> i32 {
     100
 }
 
+fn default_quick_mouse_mirror_move_interval_ms() -> u32 {
+    8
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MemoryDumpStride {
     #[default]
@@ -1116,6 +1120,30 @@ pub struct AppState {
     pub quick_fps_overlay_custom_x: i32,
     #[serde(default = "default_quick_fps_overlay_custom_y")]
     pub quick_fps_overlay_custom_y: i32,
+    #[serde(default)]
+    pub quick_mouse_mirror_enabled: bool,
+    #[serde(default)]
+    pub quick_mouse_mirror_hotkey: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub quick_mouse_mirror_source_window: String,
+    #[serde(default)]
+    pub quick_mouse_mirror_target_windows: Vec<String>,
+    #[serde(default)]
+    pub quick_mouse_mirror_auto_same_title: bool,
+    #[serde(default = "default_true")]
+    pub quick_mouse_mirror_scale_coords: bool,
+    #[serde(default)]
+    pub quick_mouse_mirror_hover: bool,
+    #[serde(default = "default_true")]
+    pub quick_mouse_mirror_right_middle: bool,
+    #[serde(default = "default_true")]
+    pub quick_mouse_mirror_scroll: bool,
+    #[serde(default)]
+    pub quick_mouse_mirror_keyboard: bool,
+    #[serde(default = "default_true")]
+    pub quick_mouse_mirror_require_source_focus: bool,
+    #[serde(default = "default_quick_mouse_mirror_move_interval_ms")]
+    pub quick_mouse_mirror_move_interval_ms: u32,
 }
 
 impl AppState {
@@ -1503,6 +1531,18 @@ impl Default for AppState {
             quick_fps_overlay_offset_y: default_quick_fps_overlay_offset(),
             quick_fps_overlay_custom_x: default_quick_fps_overlay_custom_x(),
             quick_fps_overlay_custom_y: default_quick_fps_overlay_custom_y(),
+            quick_mouse_mirror_enabled: false,
+            quick_mouse_mirror_hotkey: None,
+            quick_mouse_mirror_source_window: String::new(),
+            quick_mouse_mirror_target_windows: Vec::new(),
+            quick_mouse_mirror_auto_same_title: false,
+            quick_mouse_mirror_scale_coords: true,
+            quick_mouse_mirror_hover: false,
+            quick_mouse_mirror_right_middle: true,
+            quick_mouse_mirror_scroll: true,
+            quick_mouse_mirror_keyboard: false,
+            quick_mouse_mirror_require_source_focus: true,
+            quick_mouse_mirror_move_interval_ms: default_quick_mouse_mirror_move_interval_ms(),
         }
     }
 }
@@ -1530,6 +1570,23 @@ mod tests {
         assert_eq!(state.quick_fps_overlay_offset_y, 14);
         assert_eq!(state.quick_fps_overlay_custom_x, 100);
         assert_eq!(state.quick_fps_overlay_custom_y, 100);
+    }
+
+    #[test]
+    fn app_state_defaults_quick_mouse_mirror() {
+        let state: AppState = serde_json::from_value(json!({})).expect("default app state");
+        assert!(!state.quick_mouse_mirror_enabled);
+        assert!(state.quick_mouse_mirror_hotkey.is_none());
+        assert_eq!(state.quick_mouse_mirror_source_window, "");
+        assert!(state.quick_mouse_mirror_target_windows.is_empty());
+        assert!(!state.quick_mouse_mirror_auto_same_title);
+        assert!(state.quick_mouse_mirror_scale_coords);
+        assert!(!state.quick_mouse_mirror_hover);
+        assert!(state.quick_mouse_mirror_right_middle);
+        assert!(state.quick_mouse_mirror_scroll);
+        assert!(!state.quick_mouse_mirror_keyboard);
+        assert!(state.quick_mouse_mirror_require_source_focus);
+        assert_eq!(state.quick_mouse_mirror_move_interval_ms, 8);
     }
 
     #[test]

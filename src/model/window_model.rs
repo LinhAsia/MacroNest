@@ -263,6 +263,7 @@ pub enum CaptureRequest {
     QuickScreenDrawHotkey,
     QuickVideoRecordHotkey,
     QuickOcrHotkey,
+    QuickMouseMirrorHotkey,
     MacroStepInput {
         group_id: u32,
         preset_id: u32,

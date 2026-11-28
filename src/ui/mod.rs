@@ -158,6 +158,7 @@ enum TitlebarQuickActionKind {
     ClearOverlays,
     KeySound,
     FpsOverlay,
+    MouseMirror,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -739,6 +740,20 @@ pub struct CrosshairApp {
         i32,
         i32,
     )>,
+    last_synced_quick_mouse_mirror_config: Option<(
+        bool,
+        Option<HotkeyBinding>,
+        String,
+        Vec<String>,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        u32,
+    )>,
     last_synced_macro_master_hotkey: Option<Option<HotkeyBinding>>,
     last_synced_macros_master_enabled: Option<bool>,
     last_synced_windows_key_locked: Option<bool>,
@@ -1125,6 +1140,7 @@ impl CrosshairApp {
             last_synced_quick_ocr_config: None,
             last_synced_quick_key_sound_config: None,
             last_synced_quick_fps_overlay_config: None,
+            last_synced_quick_mouse_mirror_config: None,
             last_synced_macro_master_hotkey: None,
             last_synced_macros_master_enabled: None,
             last_synced_windows_key_locked: None,
@@ -5080,6 +5096,23 @@ impl CrosshairApp {
                     painter.rect_filled(dot_rect, 3.0, Color32::from_rgb(0, 255, 128));
                 }
             }
+            TitlebarQuickActionKind::MouseMirror => {
+                let center = rect.center();
+                let win_left =
+                    egui::Rect::from_center_size(center + vec2(-9.0, -3.0), vec2(15.0, 14.0));
+                let win_right =
+                    egui::Rect::from_center_size(center + vec2(9.0, 3.0), vec2(15.0, 14.0));
+                let stroke = egui::Stroke::new(1.7, icon_color);
+                painter.rect_stroke(win_left, 2.5, stroke, StrokeKind::Inside);
+                painter.rect_stroke(win_right, 2.5, stroke, StrokeKind::Inside);
+                // Mirrored cursor arrow dots + connecting sync line
+                painter.circle_filled(win_left.center(), 2.2, icon_color);
+                painter.circle_filled(win_right.center(), 2.2, icon_color);
+                painter.line_segment(
+                    [win_left.center() + vec2(3.0, 1.0), win_right.center() - vec2(3.0, 1.0)],
+                    egui::Stroke::new(1.4, icon_color.gamma_multiply(0.8)),
+                );
+            }
         }
     }
 
@@ -5350,6 +5383,7 @@ impl CrosshairApp {
                             | TitlebarQuickActionKind::Protractor
                             | TitlebarQuickActionKind::Ruler
                             | TitlebarQuickActionKind::FpsOverlay
+                            | TitlebarQuickActionKind::MouseMirror
                     );
                     let (pos, pivot) = if action_kind == TitlebarQuickActionKind::VideoRecord {
                         (
@@ -8608,6 +8642,437 @@ impl CrosshairApp {
                                     false
                                 })
                                 .inner
+                            },
+                        );
+                    },
+                );
+
+                // MouseMirror Action
+                ui.allocate_ui_with_layout(
+                    vec2(action_width, action_height),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        let button_response = self.titlebar_quick_action_button(
+                            ui,
+                            TitlebarQuickActionKind::MouseMirror,
+                            self.state.quick_mouse_mirror_enabled,
+                        );
+                        if button_response.clicked() {
+                            self.state.quick_mouse_mirror_enabled =
+                                !self.state.quick_mouse_mirror_enabled;
+                            self.sync_quick_mouse_mirror_config();
+                            self.persist();
+                            self.status = if self.state.quick_mouse_mirror_enabled {
+                                Self::tr_lang(
+                                    self.state.ui_language,
+                                    "Mouse mirror enabled.",
+                                    "Đã bật đồng bộ chuột.",
+                                )
+                            } else {
+                                Self::tr_lang(
+                                    self.state.ui_language,
+                                    "Mouse mirror disabled.",
+                                    "Đã tắt đồng bộ chuột.",
+                                )
+                            }
+                            .to_owned();
+                        }
+
+                        ui.add_space(6.0);
+                        let mirror_label = Self::tr_lang(
+                            self.state.ui_language,
+                            "Mouse Mirror",
+                            "Đồng bộ chuột",
+                        );
+                        ui.allocate_ui_with_layout(
+                            vec2(92.0, 28.0),
+                            egui::Layout::top_down(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(mirror_label).size(11.0).color(
+                                        if button_response.hovered() {
+                                            ui.visuals().strong_text_color()
+                                        } else {
+                                            ui.visuals().text_color()
+                                        },
+                                    ))
+                                    .wrap(),
+                                );
+                            },
+                        );
+
+                        render_popup(
+                            ui,
+                            &button_response,
+                            TitlebarQuickActionKind::MouseMirror,
+                            &mut |ui| {
+                                ui.set_min_width(196.0);
+                                let mut sync_and_persist = false;
+                                let mut sync_deferred = false;
+
+                                // Toggle hotkey button
+                                let capture_active = self.capture_target.as_ref().is_some_and(
+                                    |target| matches!(target, CaptureRequest::QuickMouseMirrorHotkey),
+                                );
+                                let hotkey_label = if capture_active {
+                                    if let Some(pending) = self.capture_hotkey_combo_keys.as_ref() {
+                                        Self::format_binding_ui(
+                                            self.state.ui_language,
+                                            Some(&Self::hotkey_binding_from_combo_keys(pending.clone())),
+                                        )
+                                    } else {
+                                        Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Capturing...",
+                                            "Đang bắt phím...",
+                                        )
+                                        .to_owned()
+                                    }
+                                } else {
+                                    self.state
+                                        .quick_mouse_mirror_hotkey
+                                        .as_ref()
+                                        .map(|binding| {
+                                            format!(
+                                                "{}: {}",
+                                                Self::tr_lang(
+                                                    self.state.ui_language,
+                                                    "Hotkey",
+                                                    "Phím tắt",
+                                                ),
+                                                Self::format_binding_ui(
+                                                    self.state.ui_language,
+                                                    Some(binding),
+                                                )
+                                            )
+                                        })
+                                        .unwrap_or_else(|| {
+                                            Self::tr_lang(
+                                                self.state.ui_language,
+                                                "Set toggle hotkey",
+                                                "Đặt phím tắt bật/tắt",
+                                            )
+                                            .to_owned()
+                                        })
+                                };
+                                if ui.add_sized([186.0, 22.0], Button::new(hotkey_label)).clicked() {
+                                    if capture_active {
+                                        self.cancel_capture();
+                                    } else if self.state.quick_mouse_mirror_hotkey.is_some() {
+                                        self.state.quick_mouse_mirror_hotkey = None;
+                                        sync_and_persist = true;
+                                        self.status = "Cleared mouse mirror toggle hotkey.".to_owned();
+                                    } else {
+                                        self.begin_capture(
+                                            CaptureRequest::QuickMouseMirrorHotkey,
+                                            "Press the key that toggles mouse mirror.".to_owned(),
+                                        );
+                                    }
+                                }
+
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(Self::tr_lang(
+                                        self.state.ui_language,
+                                        "Source Window",
+                                        "Cửa sổ nguồn",
+                                    ))
+                                    .size(10.0),
+                                );
+                                let src_selected = if self
+                                    .state
+                                    .quick_mouse_mirror_source_window
+                                    .is_empty()
+                                {
+                                    Self::tr_lang(
+                                        self.state.ui_language,
+                                        "(Focused Window)",
+                                        "(Cửa sổ đang focus)",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    Self::truncate_window_title(
+                                        &Self::quick_action_window_display(
+                                            &self.state.quick_mouse_mirror_source_window,
+                                            &self.open_window_infos,
+                                        ),
+                                        22,
+                                    )
+                                };
+                                let src_resp = egui::ComboBox::from_id_salt(
+                                    "quick-mouse-mirror-source-window",
+                                )
+                                .width(186.0)
+                                .selected_text(src_selected)
+                                .show_ui(ui, |ui| {
+                                    let mut changed = false;
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.state.quick_mouse_mirror_source_window,
+                                            String::new(),
+                                            Self::tr_lang(
+                                                self.state.ui_language,
+                                                "(Focused Window)",
+                                                "(Cửa sổ đang focus)",
+                                            ),
+                                        )
+                                        .clicked();
+                                    for window in &self.open_window_infos {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut self.state.quick_mouse_mirror_source_window,
+                                                window.selector.clone(),
+                                                Self::truncate_window_title(
+                                                    &Self::quick_action_window_display(
+                                                        &window.selector,
+                                                        &self.open_window_infos,
+                                                    ),
+                                                    24,
+                                                ),
+                                            )
+                                            .clicked();
+                                    }
+                                    changed
+                                });
+                                if src_resp.response.clicked() {
+                                    self.ensure_open_windows_ready(true);
+                                }
+                                if src_resp.inner.unwrap_or(false) {
+                                    // Don't keep the source window inside explicit targets
+                                    let src = &self.state.quick_mouse_mirror_source_window;
+                                    if !src.is_empty() {
+                                        self.state
+                                            .quick_mouse_mirror_target_windows
+                                            .retain(|t| t != src);
+                                    }
+                                    sync_and_persist = true;
+                                }
+
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(Self::tr_lang(
+                                        self.state.ui_language,
+                                        "Target Window(s)",
+                                        "Cửa sổ đích",
+                                    ))
+                                    .size(10.0),
+                                );
+                                let mut toggle_target = String::new();
+                                let target_combo_label = if self
+                                    .state
+                                    .quick_mouse_mirror_target_windows
+                                    .is_empty()
+                                {
+                                    Self::tr_lang(
+                                        self.state.ui_language,
+                                        "+ Add target window",
+                                        "+ Thêm cửa sổ đích",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    format!(
+                                        "{} ({})",
+                                        Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Targets",
+                                            "Đích",
+                                        ),
+                                        self.state.quick_mouse_mirror_target_windows.len()
+                                    )
+                                };
+                                let target_combo = egui::ComboBox::from_id_salt(
+                                    "quick-mouse-mirror-target-windows",
+                                )
+                                .width(186.0)
+                                .selected_text(target_combo_label)
+                                .show_ui(ui, |ui| {
+                                    for window in &self.open_window_infos {
+                                        let is_src = !self
+                                            .state
+                                            .quick_mouse_mirror_source_window
+                                            .is_empty()
+                                            && window.selector
+                                                == self.state.quick_mouse_mirror_source_window;
+                                        let is_added = self
+                                            .state
+                                            .quick_mouse_mirror_target_windows
+                                            .contains(&window.selector);
+                                        let tag = if is_src {
+                                            "[Src]"
+                                        } else if is_added {
+                                            "[x]"
+                                        } else {
+                                            "[+]"
+                                        };
+                                        let label = format!(
+                                            "{tag} {}",
+                                            Self::truncate_window_title(
+                                                &Self::quick_action_window_display(
+                                                    &window.selector,
+                                                    &self.open_window_infos,
+                                                ),
+                                                22,
+                                            )
+                                        );
+                                        if is_src {
+                                            ui.add_enabled_ui(false, |ui| {
+                                                let _ = ui.selectable_label(true, label);
+                                            });
+                                        } else if ui.selectable_label(is_added, label).clicked() {
+                                            toggle_target = window.selector.clone();
+                                        }
+                                    }
+                                });
+                                if target_combo.response.clicked() {
+                                    self.ensure_open_windows_ready(true);
+                                }
+                                if !toggle_target.is_empty() {
+                                    if let Some(pos) = self
+                                        .state
+                                        .quick_mouse_mirror_target_windows
+                                        .iter()
+                                        .position(|s| s == &toggle_target)
+                                    {
+                                        self.state.quick_mouse_mirror_target_windows.remove(pos);
+                                    } else {
+                                        self.state
+                                            .quick_mouse_mirror_target_windows
+                                            .push(toggle_target);
+                                    }
+                                    sync_and_persist = true;
+                                }
+
+                                if !self.state.quick_mouse_mirror_target_windows.is_empty() {
+                                    let mut remove_idx = None;
+                                    for (i, selector) in self
+                                        .state
+                                        .quick_mouse_mirror_target_windows
+                                        .iter()
+                                        .enumerate()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("x").clicked() {
+                                                remove_idx = Some(i);
+                                            }
+                                            let title = Self::truncate_window_title(
+                                                &Self::quick_action_window_display(
+                                                    selector,
+                                                    &self.open_window_infos,
+                                                ),
+                                                20,
+                                            );
+                                            ui.label(RichText::new(title).size(10.5));
+                                        });
+                                    }
+                                    if let Some(idx) = remove_idx {
+                                        self.state.quick_mouse_mirror_target_windows.remove(idx);
+                                        sync_and_persist = true;
+                                    }
+                                }
+
+                                ui.add_space(4.0);
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_auto_same_title,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Auto-sync same title windows",
+                                            "Tự đồng bộ cửa sổ trùng tên",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_scale_coords,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Scale coordinates to target size",
+                                            "Co giãn tọa độ theo kích thước",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_require_source_focus,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Only when source focused",
+                                            "Chỉ khi cửa sổ nguồn focus",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_hover,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Mirror hover move (no click)",
+                                            "Đồng bộ di chuột khi chưa nhấn",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_right_middle,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Mirror right / middle / side",
+                                            "Đồng bộ chuột phải / giữa / hông",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_scroll,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Mirror scroll wheel",
+                                            "Đồng bộ cuộn chuột",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+                                sync_and_persist |= ui
+                                    .checkbox(
+                                        &mut self.state.quick_mouse_mirror_keyboard,
+                                        RichText::new(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Mirror keyboard",
+                                            "Đồng bộ bàn phím",
+                                        ))
+                                        .size(10.5),
+                                    )
+                                    .changed();
+
+                                ui.add_space(2.0);
+                                sync_deferred |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut self.state.quick_mouse_mirror_move_interval_ms,
+                                            0..=50,
+                                        )
+                                        .text(Self::tr_lang(
+                                            self.state.ui_language,
+                                            "Drag rate",
+                                            "Độ trễ kéo",
+                                        ))
+                                        .suffix("ms"),
+                                    )
+                                    .changed();
+
+                                if sync_and_persist {
+                                    self.sync_quick_mouse_mirror_config();
+                                    self.persist();
+                                } else if sync_deferred {
+                                    self.sync_quick_mouse_mirror_config();
+                                    self.persist_deferred(ui.ctx());
+                                }
+                                false
                             },
                         );
                     },
@@ -14828,6 +15293,7 @@ impl CrosshairApp {
                     | CaptureRequest::QuickScreenDrawHotkey
                     | CaptureRequest::QuickVideoRecordHotkey
                     | CaptureRequest::QuickOcrHotkey
+                    | CaptureRequest::QuickMouseMirrorHotkey
                     | CaptureRequest::MacrosMasterHotkey
             ),
         }
@@ -14869,6 +15335,7 @@ impl CrosshairApp {
             CaptureRequest::QuickScreenDrawHotkey
                 | CaptureRequest::QuickVideoRecordHotkey
                 | CaptureRequest::QuickOcrHotkey
+                | CaptureRequest::QuickMouseMirrorHotkey
         )
     }
 
@@ -15121,6 +15588,12 @@ impl CrosshairApp {
                 self.sync_quick_ocr_config();
                 self.persist();
                 self.status = "Captured OCR trigger key.".to_owned();
+            }
+            (CaptureRequest::QuickMouseMirrorHotkey, CapturedInput::Binding(binding)) => {
+                self.state.quick_mouse_mirror_hotkey = Some(binding);
+                self.sync_quick_mouse_mirror_config();
+                self.persist();
+                self.status = "Captured mouse mirror toggle hotkey.".to_owned();
             }
             (CaptureRequest::PinPresetHotkey(preset_id), CapturedInput::Binding(binding)) => {
                 if let Some(preset) = self
@@ -15556,6 +16029,7 @@ impl CrosshairApp {
                 | CaptureRequest::QuickScreenDrawHotkey
                 | CaptureRequest::QuickVideoRecordHotkey
                 | CaptureRequest::QuickOcrHotkey
+                | CaptureRequest::QuickMouseMirrorHotkey
         ) {
             false
         } else {
@@ -15711,6 +16185,7 @@ impl CrosshairApp {
                     | CaptureRequest::QuickScreenDrawHotkey
                     | CaptureRequest::QuickVideoRecordHotkey
                     | CaptureRequest::QuickOcrHotkey
+                    | CaptureRequest::QuickMouseMirrorHotkey
             )
             && let Some(pending) = self.capture_hotkey_combo_keys.as_ref()
         {
@@ -17016,6 +17491,13 @@ impl eframe::App for CrosshairApp {
                 UiCommand::SetMacrosMasterEnabled(enabled, status) => {
                     self.state.macros_master_enabled = enabled;
                     self.last_synced_macros_master_enabled = Some(enabled);
+                    self.persist();
+                    self.status = status;
+                    ctx.request_repaint();
+                }
+                UiCommand::QuickMouseMirrorEnabled(enabled, status) => {
+                    self.state.quick_mouse_mirror_enabled = enabled;
+                    self.sync_quick_mouse_mirror_config();
                     self.persist();
                     self.status = status;
                     ctx.request_repaint();
@@ -18583,6 +19065,9 @@ impl eframe::App for CrosshairApp {
                             active_count += 1;
                         }
                         if self.state.quick_key_sound_enabled {
+                            active_count += 1;
+                        }
+                        if self.state.quick_mouse_mirror_enabled {
                             active_count += 1;
                         }
                         if active_count > 0 {

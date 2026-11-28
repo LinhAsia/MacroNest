@@ -449,6 +449,9 @@ mod windows_overlay {
     pub static ACTIVE_ESP_SCAN_PRESET_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     static QUICK_KEY_MASCOT_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static QUICK_MOUSE_MIRROR_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static QUICK_MOUSE_MIRROR_KEYBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static QUICK_MOUSE_MIRROR_HAS_DRAG: AtomicBool = AtomicBool::new(false);
     static MOUSE_PATH_DRAW_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static MOUSE_RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
     static MACRO_RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2229,6 +2232,20 @@ mod windows_overlay {
             custom_x: i32,
             custom_y: i32,
         },
+        UpdateQuickMouseMirrorConfig {
+            enabled: bool,
+            hotkey: Option<HotkeyBinding>,
+            source_window: String,
+            target_windows: Vec<String>,
+            auto_same_title: bool,
+            scale_coords: bool,
+            mirror_hover: bool,
+            mirror_right_middle: bool,
+            mirror_scroll: bool,
+            mirror_keyboard: bool,
+            require_source_focus: bool,
+            move_interval_ms: u32,
+        },
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2657,6 +2674,7 @@ mod windows_overlay {
             status: String,
         },
         SetMacrosMasterEnabled(bool, String),
+        QuickMouseMirrorEnabled(bool, String),
         MousePathRecordingStarted(u32, String),
         MousePathRecordingFinished(u32, Vec<MousePathEvent>, String),
         MousePathDrawCaptureCancelled(String),
@@ -2954,6 +2972,9 @@ mod windows_overlay {
         pub(crate) quick_ocr_hotkey: Option<HotkeyBinding>,
         pub(crate) quick_ocr_language: String,
         pub(crate) quick_ocr_freeze: bool,
+        pub(crate) quick_mouse_mirror_enabled: bool,
+        pub(crate) quick_mouse_mirror_hotkey: Option<HotkeyBinding>,
+        pub(crate) quick_mouse_mirror_keyboard: bool,
     }
 
     impl Default for HookState {
@@ -3066,6 +3087,9 @@ mod windows_overlay {
                 quick_ocr_hotkey: None,
                 quick_ocr_language: crate::ocr::OCR_DEFAULT_CODE.to_owned(),
                 quick_ocr_freeze: true,
+                quick_mouse_mirror_enabled: false,
+                quick_mouse_mirror_hotkey: None,
+                quick_mouse_mirror_keyboard: false,
             }
         }
     }
@@ -5450,6 +5474,18 @@ mod windows_overlay {
                             return LRESULT(1);
                         }
                     }
+                    let mirror_hotkey = HOOK_STATE.lock().quick_mouse_mirror_hotkey.clone();
+                    if quick_ocr_trigger_allowed
+                        && let Some(trigger) = mirror_hotkey
+                        && hotkey::binding_matches(&trigger, &binding)
+                    {
+                        if is_key_down && !is_repeat_key(&key_name) {
+                            toggle_quick_mouse_mirror_from_hotkey();
+                            update_held_key(info.vkCode, is_key_down, is_key_up);
+                            update_modifier_state(info.vkCode, is_key_down);
+                            return LRESULT(1);
+                        }
+                    }
                 }
                 let windows_key_locked = {
                     let hook_state = HOOK_STATE.lock();
@@ -5590,6 +5626,15 @@ mod windows_overlay {
                     if is_key_up {
                         update_quick_key_display_key(&key_name, info.vkCode, false, true);
                     }
+                    if !swallow && QUICK_MOUSE_MIRROR_KEYBOARD_ACTIVE.load(Ordering::Relaxed) {
+                        enqueue_key_mirror_event(
+                            info.vkCode,
+                            info.scanCode,
+                            info.flags.0,
+                            is_key_down,
+                            is_key_up,
+                        );
+                    }
                     return if swallow {
                         LRESULT(1)
                     } else {
@@ -5643,6 +5688,13 @@ mod windows_overlay {
 
                 if QUICK_KEY_MASCOT_ACTIVE.load(Ordering::Relaxed) {
                     wake_command_queue();
+                }
+
+                if QUICK_MOUSE_MIRROR_ACTIVE.load(Ordering::Relaxed)
+                    && (!UI_WINDOW_FOREGROUND.load(Ordering::Relaxed)
+                        || QUICK_MOUSE_MIRROR_HAS_DRAG.load(Ordering::Relaxed))
+                {
+                    enqueue_mouse_mirror_event(message, info.pt.x, info.pt.y, info.mouseData);
                 }
 
                 return CallNextHookEx(None, code, wparam, lparam);
@@ -5831,6 +5883,18 @@ mod windows_overlay {
                 if should_bypass_mouse_event_for_app_window(root)
                     && !screen_draw_mouse_event_matches_trigger(message, mouse_data)
                 {
+                    if QUICK_MOUSE_MIRROR_ACTIVE.load(Ordering::Relaxed)
+                        && QUICK_MOUSE_MIRROR_HAS_DRAG.load(Ordering::Relaxed)
+                        && matches!(
+                            message,
+                            WM_LBUTTONUP
+                                | WM_RBUTTONUP
+                                | windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONUP
+                                | WM_XBUTTONUP
+                        )
+                    {
+                        enqueue_mouse_mirror_event(message, info.pt.x, info.pt.y, info.mouseData);
+                    }
                     return CallNextHookEx(None, code, wparam, lparam);
                 }
             }
@@ -6060,6 +6124,15 @@ mod windows_overlay {
                         return LRESULT(1);
                     }
                 }
+                let mirror_hotkey = HOOK_STATE.lock().quick_mouse_mirror_hotkey.clone();
+                if let Some(trigger) = mirror_hotkey
+                    && hotkey::binding_matches(&trigger, &binding)
+                {
+                    if is_down {
+                        toggle_quick_mouse_mirror_from_hotkey();
+                    }
+                    return LRESULT(1);
+                }
                 if let Some(swallow) = process_screen_draw_mouse_hotkey_event(message, mouse_data) {
                     if swallow {
                         return LRESULT(1);
@@ -6105,6 +6178,10 @@ mod windows_overlay {
                 };
                 if macros_master_enabled {
                     swallow |= binding_matches_any_hold_macro(&binding);
+                }
+
+                if !swallow && QUICK_MOUSE_MIRROR_ACTIVE.load(Ordering::Relaxed) {
+                    enqueue_mouse_mirror_event(message, info.pt.x, info.pt.y, info.mouseData);
                 }
 
                 return if swallow {
@@ -10721,6 +10798,44 @@ mod windows_overlay {
                     hook_state.quick_ocr_hotkey = hotkey;
                     hook_state.quick_ocr_language = language;
                     hook_state.quick_ocr_freeze = freeze;
+                }
+
+                OverlayCommand::UpdateQuickMouseMirrorConfig {
+                    enabled,
+                    hotkey,
+                    source_window,
+                    target_windows,
+                    auto_same_title,
+                    scale_coords,
+                    mirror_hover,
+                    mirror_right_middle,
+                    mirror_scroll,
+                    mirror_keyboard,
+                    require_source_focus,
+                    move_interval_ms,
+                } => {
+                    {
+                        let mut hook_state = HOOK_STATE.lock();
+                        hook_state.quick_mouse_mirror_enabled = enabled;
+                        hook_state.quick_mouse_mirror_hotkey = hotkey;
+                        hook_state.quick_mouse_mirror_keyboard = mirror_keyboard;
+                    }
+                    QUICK_MOUSE_MIRROR_ACTIVE.store(enabled, Ordering::Release);
+                    QUICK_MOUSE_MIRROR_KEYBOARD_ACTIVE
+                        .store(enabled && mirror_keyboard, Ordering::Release);
+                    let _ = mouse_mirror_sender().send(MouseMirrorMsg::Config(MouseMirrorConfig {
+                        enabled,
+                        source_window,
+                        target_windows,
+                        auto_same_title,
+                        scale_coords,
+                        mirror_hover,
+                        mirror_right_middle,
+                        mirror_scroll,
+                        mirror_keyboard,
+                        require_source_focus,
+                        move_interval_ms,
+                    }));
                 }
 
                 OverlayCommand::UpdateScreenDrawConfig {
@@ -37912,6 +38027,621 @@ mod windows_overlay {
         Ok(())
     }
 
+    #[derive(Debug, Clone, Default)]
+    struct MouseMirrorConfig {
+        enabled: bool,
+        source_window: String,
+        target_windows: Vec<String>,
+        auto_same_title: bool,
+        scale_coords: bool,
+        mirror_hover: bool,
+        mirror_right_middle: bool,
+        mirror_scroll: bool,
+        mirror_keyboard: bool,
+        require_source_focus: bool,
+        move_interval_ms: u32,
+    }
+
+    #[derive(Debug, Clone)]
+    enum MouseMirrorMsg {
+        Config(MouseMirrorConfig),
+        SetEnabled(bool),
+        Mouse {
+            message: u32,
+            x: i32,
+            y: i32,
+            mouse_data: u32,
+        },
+        Key {
+            vk: u32,
+            scan: u32,
+            flags: u32,
+            is_down: bool,
+            is_up: bool,
+        },
+    }
+
+    pub(crate) fn map_mirror_point(
+        screen_x: i32,
+        screen_y: i32,
+        src_bounds: (i32, i32, i32, i32),
+        dst_bounds: (i32, i32, i32, i32),
+        scale_coords: bool,
+        clamp_to_bounds: bool,
+    ) -> Option<(i32, i32)> {
+        let (sx, sy, sw, sh) = src_bounds;
+        let (dx, dy, dw, dh) = dst_bounds;
+        if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+            return None;
+        }
+        let mut rel_x = screen_x - sx;
+        let mut rel_y = screen_y - sy;
+        if !clamp_to_bounds && (rel_x < 0 || rel_y < 0 || rel_x >= sw || rel_y >= sh) {
+            return None;
+        }
+        rel_x = rel_x.clamp(0, sw - 1);
+        rel_y = rel_y.clamp(0, sh - 1);
+
+        let (dst_rel_x, dst_rel_y) = if scale_coords {
+            let mx = ((rel_x as i64 * dw as i64) / sw as i64).clamp(0, (dw - 1) as i64) as i32;
+            let my = ((rel_y as i64 * dh as i64) / sh as i64).clamp(0, (dh - 1) as i64) as i32;
+            (mx, my)
+        } else {
+            (rel_x.clamp(0, dw - 1), rel_y.clamp(0, dh - 1))
+        };
+
+        Some((dx + dst_rel_x, dy + dst_rel_y))
+    }
+
+    #[inline]
+    fn pack_lparam_coords(x: i32, y: i32) -> LPARAM {
+        let low = (x as i16 as u16) as u32;
+        let high = (y as i16 as u16) as u32;
+        LPARAM(((high << 16) | low) as isize)
+    }
+
+    unsafe fn deepest_child_at_screen_point(root_hwnd: HWND, screen_pt: POINT) -> HWND {
+        let mut cur = root_hwnd;
+        for _ in 0..8 {
+            let mut client_pt = screen_pt;
+            let _ = ScreenToClient(cur, &mut client_pt);
+            let child = ChildWindowFromPointEx(
+                cur,
+                client_pt,
+                CWP_SKIPINVISIBLE | CWP_SKIPDISABLED,
+            );
+            if child.0.is_null() || child == cur {
+                break;
+            }
+            cur = child;
+        }
+        cur
+    }
+
+    fn resolve_mirror_source_hwnd(config: &MouseMirrorConfig, click_pt: Option<POINT>) -> Option<HWND> {
+        let fg = unsafe { GetForegroundWindow() };
+        let hwnd = if config.source_window.trim().is_empty() {
+            if config.require_source_focus {
+                (!fg.0.is_null()).then_some(fg)?
+            } else if let Some(pt) = click_pt {
+                let hit = unsafe { WindowFromPoint(pt) };
+                if hit.0.is_null() {
+                    return None;
+                }
+                let root = unsafe { GetAncestor(hit, GA_ROOT) };
+                if !root.0.is_null() { root } else { hit }
+            } else {
+                (!fg.0.is_null()).then_some(fg)?
+            }
+        } else {
+            let h = crate::window_list::find_window_handle(Some(config.source_window.trim()))?;
+            if config.require_source_focus && fg != h {
+                return None;
+            }
+            h
+        };
+
+        if hwnd.0.is_null()
+            || unsafe { !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() }
+            || is_internal_app_window(hwnd)
+            || looks_like_main_ui_window(hwnd)
+        {
+            return None;
+        }
+        Some(hwnd)
+    }
+
+    fn resolve_mirror_target_hwnds(config: &MouseMirrorConfig, src_hwnd: HWND) -> Vec<HWND> {
+        let mut targets: Vec<HWND> = Vec::new();
+        let mut push_if_valid = |hwnd: HWND| {
+            if hwnd.0.is_null()
+                || hwnd == src_hwnd
+                || unsafe { !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() }
+                || is_internal_app_window(hwnd)
+                || looks_like_main_ui_window(hwnd)
+                || targets.contains(&hwnd)
+            {
+                return;
+            }
+            targets.push(hwnd);
+        };
+
+        for selector in &config.target_windows {
+            if let Some(hwnd) = crate::window_list::find_window_handle(Some(selector)) {
+                push_if_valid(hwnd);
+            }
+        }
+
+        if config.auto_same_title {
+            if let Some(title) = crate::window_list::window_title(src_hwnd) {
+                for hwnd in crate::window_list::find_all_windows_by_candidate(&title, true) {
+                    push_if_valid(hwnd);
+                }
+            }
+        }
+
+        targets
+    }
+
+    struct MouseMirrorRuntime {
+        config: MouseMirrorConfig,
+        active_drag_buttons: u32,
+        drag_src_hwnd: Option<HWND>,
+        drag_child_targets: HashMap<isize, HWND>,
+        last_move_sent_at: Instant,
+    }
+
+    impl MouseMirrorRuntime {
+        fn new() -> Self {
+            Self {
+                config: MouseMirrorConfig::default(),
+                active_drag_buttons: 0,
+                drag_src_hwnd: None,
+                drag_child_targets: HashMap::new(),
+                last_move_sent_at: Instant::now(),
+            }
+        }
+
+        fn release_all_drag_buttons(&mut self) {
+            if self.active_drag_buttons == 0 {
+                self.drag_child_targets.clear();
+                self.drag_src_hwnd = None;
+                QUICK_MOUSE_MIRROR_HAS_DRAG.store(false, Ordering::Release);
+                return;
+            }
+            let buttons = self.active_drag_buttons;
+            self.active_drag_buttons = 0;
+            QUICK_MOUSE_MIRROR_HAS_DRAG.store(false, Ordering::Release);
+            unsafe {
+                for (_, target) in self.drag_child_targets.drain() {
+                    if !target.0.is_null() && IsWindow(Some(target)).as_bool() {
+                        if buttons & 0x0001 != 0 {
+                            let _ = PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+                        }
+                        if buttons & 0x0002 != 0 {
+                            let _ = PostMessageW(Some(target), WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+                        }
+                        if buttons & 0x0010 != 0 {
+                            let _ = PostMessageW(Some(target), WM_MBUTTONUP, WPARAM(0), LPARAM(0));
+                        }
+                        if buttons & 0x0020 != 0 {
+                            let _ = PostMessageW(Some(target), WM_XBUTTONUP, WPARAM(1 << 16), LPARAM(0));
+                        }
+                        if buttons & 0x0040 != 0 {
+                            let _ = PostMessageW(Some(target), WM_XBUTTONUP, WPARAM(2 << 16), LPARAM(0));
+                        }
+                    }
+                }
+            }
+            self.drag_src_hwnd = None;
+        }
+
+        fn handle_mouse(&mut self, message: u32, x: i32, y: i32, mouse_data: u32) {
+            if !self.config.enabled {
+                return;
+            }
+
+            let is_move = message == WM_MOUSEMOVE;
+            if is_move && self.active_drag_buttons == 0 && !self.config.mirror_hover {
+                return;
+            }
+
+            let button_mask: Option<(u32, bool)> = match message {
+                WM_LBUTTONDOWN => Some((0x0001, true)),
+                WM_LBUTTONUP => Some((0x0001, false)),
+                WM_RBUTTONDOWN if self.config.mirror_right_middle => Some((0x0002, true)),
+                WM_RBUTTONUP if self.config.mirror_right_middle => Some((0x0002, false)),
+                WM_MBUTTONDOWN if self.config.mirror_right_middle => Some((0x0010, true)),
+                WM_MBUTTONUP if self.config.mirror_right_middle => Some((0x0010, false)),
+                WM_XBUTTONDOWN if self.config.mirror_right_middle => {
+                    let xbtn = ((mouse_data >> 16) & 0xFFFF) as u16;
+                    if xbtn == 1 {
+                        Some((0x0020, true))
+                    } else if xbtn == 2 {
+                        Some((0x0040, true))
+                    } else {
+                        None
+                    }
+                }
+                WM_XBUTTONUP if self.config.mirror_right_middle => {
+                    let xbtn = ((mouse_data >> 16) & 0xFFFF) as u16;
+                    if xbtn == 1 {
+                        Some((0x0020, false))
+                    } else if xbtn == 2 {
+                        Some((0x0040, false))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            let is_wheel = message == WM_MOUSEWHEEL;
+            if !is_move && !is_wheel && button_mask.is_none() {
+                return;
+            }
+            if is_wheel && !self.config.mirror_scroll {
+                return;
+            }
+
+            let is_up = matches!(button_mask, Some((_, false)));
+            let is_down = matches!(button_mask, Some((_, true)));
+            let clamp_to_bounds = (is_move || is_up) && self.active_drag_buttons != 0;
+
+            if is_up {
+                let (mask, _) = button_mask.unwrap();
+                if self.active_drag_buttons & mask == 0 {
+                    return;
+                }
+            }
+
+            let src_hwnd = if clamp_to_bounds {
+                match self.drag_src_hwnd {
+                    Some(h) if unsafe { IsWindow(Some(h)).as_bool() } => h,
+                    _ => {
+                        self.release_all_drag_buttons();
+                        return;
+                    }
+                }
+            } else {
+                let Some(h) = resolve_mirror_source_hwnd(&self.config, Some(POINT { x, y })) else {
+                    return;
+                };
+                if is_down || is_wheel {
+                    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+                    if !hit.0.is_null() {
+                        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+                        let root = if !root.0.is_null() { root } else { hit };
+                        if root != h {
+                            return;
+                        }
+                    }
+                }
+                h
+            };
+
+            let Some(src_bounds) = crate::window_list::window_client_bounds_for_hwnd(src_hwnd) else {
+                if is_up {
+                    self.release_all_drag_buttons();
+                }
+                return;
+            };
+
+            // Quick early bounds check before enumerating targets
+            if !clamp_to_bounds {
+                let (sx, sy, sw, sh) = src_bounds;
+                if x < sx || y < sy || x >= sx + sw || y >= sy + sh {
+                    return;
+                }
+            }
+
+            let targets = resolve_mirror_target_hwnds(&self.config, src_hwnd);
+            if targets.is_empty() {
+                if is_up {
+                    let (mask, _) = button_mask.unwrap();
+                    self.active_drag_buttons &= !mask;
+                    if self.active_drag_buttons == 0 {
+                        self.drag_child_targets.clear();
+                        self.drag_src_hwnd = None;
+                        QUICK_MOUSE_MIRROR_HAS_DRAG.store(false, Ordering::Release);
+                    }
+                }
+                return;
+            }
+
+            if is_down {
+                let (mask, _) = button_mask.unwrap();
+                self.active_drag_buttons |= mask;
+                self.drag_src_hwnd = Some(src_hwnd);
+                QUICK_MOUSE_MIRROR_HAS_DRAG.store(true, Ordering::Release);
+            } else if is_up {
+                let (mask, _) = button_mask.unwrap();
+                self.active_drag_buttons &= !mask;
+            }
+
+            let mk_wparam = self.active_drag_buttons as usize;
+
+            for root_target in targets {
+                let Some(dst_bounds) = crate::window_list::window_client_bounds_for_hwnd(root_target)
+                else {
+                    continue;
+                };
+                let Some((dst_sx, dst_sy)) = map_mirror_point(
+                    x,
+                    y,
+                    src_bounds,
+                    dst_bounds,
+                    self.config.scale_coords,
+                    clamp_to_bounds,
+                ) else {
+                    continue;
+                };
+
+                unsafe {
+                    let screen_pt = POINT { x: dst_sx, y: dst_sy };
+                    let target = if let Some(&cached_child) =
+                        self.drag_child_targets.get(&(root_target.0 as isize))
+                    {
+                        if !cached_child.0.is_null() && IsWindow(Some(cached_child)).as_bool() {
+                            cached_child
+                        } else {
+                            deepest_child_at_screen_point(root_target, screen_pt)
+                        }
+                    } else {
+                        let child = deepest_child_at_screen_point(root_target, screen_pt);
+                        if self.active_drag_buttons != 0 {
+                            self.drag_child_targets.insert(root_target.0 as isize, child);
+                        }
+                        child
+                    };
+
+                    let mut target_pt = screen_pt;
+                    let _ = ScreenToClient(target, &mut target_pt);
+                    let client_lparam = pack_lparam_coords(target_pt.x, target_pt.y);
+
+                    if is_move {
+                        let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(mk_wparam), client_lparam);
+                    } else if is_wheel {
+                        let wheel_hi = ((mouse_data >> 16) & 0xFFFF) as usize;
+                        let wheel_wparam = WPARAM((wheel_hi << 16) | mk_wparam);
+                        let screen_lparam = pack_lparam_coords(dst_sx, dst_sy);
+                        let _ = PostMessageW(Some(target), WM_MOUSEWHEEL, wheel_wparam, screen_lparam);
+                    } else {
+                        // Send hover move first so target controls/games update cursor coordinates before down/up.
+                        let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(mk_wparam), client_lparam);
+                        let post_wparam = match message {
+                            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                                let xbtn = ((mouse_data >> 16) & 0xFFFF) as usize;
+                                WPARAM((xbtn << 16) | mk_wparam)
+                            }
+                            _ => WPARAM(mk_wparam),
+                        };
+                        let _ = PostMessageW(Some(target), message, post_wparam, client_lparam);
+                    }
+                }
+            }
+
+            if is_move {
+                self.last_move_sent_at = Instant::now();
+            }
+            if is_up && self.active_drag_buttons == 0 {
+                self.drag_child_targets.clear();
+                self.drag_src_hwnd = None;
+                QUICK_MOUSE_MIRROR_HAS_DRAG.store(false, Ordering::Release);
+            }
+        }
+
+        fn handle_key(&self, vk: u32, scan: u32, flags: u32, is_down: bool, is_up: bool) {
+            if !self.config.enabled || !self.config.mirror_keyboard || (!is_down && !is_up) {
+                return;
+            }
+            let Some(src_hwnd) = resolve_mirror_source_hwnd(&self.config, None) else {
+                return;
+            };
+            let targets = resolve_mirror_target_hwnds(&self.config, src_hwnd);
+            if targets.is_empty() {
+                return;
+            }
+
+            let extended_bit: u32 = if (flags & 0x01) != 0 { 1 << 24 } else { 0 };
+            let is_syskey = matches!(vk, 0x12 | 0xA4 | 0xA5 | 0x79);
+            let msg = if is_down {
+                if is_syskey { WM_SYSKEYDOWN } else { WM_KEYDOWN }
+            } else if is_syskey {
+                WM_SYSKEYUP
+            } else {
+                WM_KEYUP
+            };
+            let lparam = if is_down {
+                LPARAM((1u32 | ((scan & 0xFF) << 16) | extended_bit) as isize)
+            } else {
+                LPARAM((1u32 | ((scan & 0xFF) << 16) | extended_bit | (1 << 30) | (1 << 31)) as isize)
+            };
+
+            unsafe {
+                for root_target in targets {
+                    let target = find_background_input_child(root_target);
+                    let _ = PostMessageW(Some(target), msg, WPARAM(vk as usize), lparam);
+                    if is_down {
+                        let ch = MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR);
+                        if ch > 0 && ch < 0x8000 {
+                            let _ = PostMessageW(Some(target), WM_CHAR, WPARAM(ch as usize), lparam);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static MOUSE_MIRROR_TX: std::sync::OnceLock<crossbeam_channel::Sender<MouseMirrorMsg>> =
+        std::sync::OnceLock::new();
+
+    fn mouse_mirror_sender() -> &'static crossbeam_channel::Sender<MouseMirrorMsg> {
+        MOUSE_MIRROR_TX.get_or_init(|| {
+            let (tx, rx) = crossbeam_channel::unbounded::<MouseMirrorMsg>();
+            thread::spawn(move || {
+                let mut rt = MouseMirrorRuntime::new();
+                let mut buffered: Option<MouseMirrorMsg> = None;
+                let mut throttled_move: Option<(i32, i32, u32)> = None;
+
+                loop {
+                    let msg = if let Some(m) = buffered.take() {
+                        m
+                    } else if let Some((mx, my, mdata)) = throttled_move {
+                        let interval = Duration::from_millis(rt.config.move_interval_ms.min(50) as u64);
+                        let elapsed = rt.last_move_sent_at.elapsed();
+                        if elapsed >= interval {
+                            throttled_move = None;
+                            MouseMirrorMsg::Mouse {
+                                message: WM_MOUSEMOVE,
+                                x: mx,
+                                y: my,
+                                mouse_data: mdata,
+                            }
+                        } else {
+                            match rx.recv_timeout(interval - elapsed) {
+                                Ok(next) => next,
+                                Err(_) => {
+                                    throttled_move = None;
+                                    MouseMirrorMsg::Mouse {
+                                        message: WM_MOUSEMOVE,
+                                        x: mx,
+                                        y: my,
+                                        mouse_data: mdata,
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        }
+                    };
+
+                    match msg {
+                        MouseMirrorMsg::Config(cfg) => {
+                            if !cfg.enabled {
+                                rt.release_all_drag_buttons();
+                                throttled_move = None;
+                            }
+                            rt.config = cfg;
+                        }
+                        MouseMirrorMsg::SetEnabled(enabled) => {
+                            if !enabled {
+                                rt.release_all_drag_buttons();
+                                throttled_move = None;
+                            }
+                            rt.config.enabled = enabled;
+                        }
+                        MouseMirrorMsg::Key { vk, scan, flags, is_down, is_up } => {
+                            if let Some((mx, my, mdata)) = throttled_move.take() {
+                                rt.handle_mouse(WM_MOUSEMOVE, mx, my, mdata);
+                            }
+                            rt.handle_key(vk, scan, flags, is_down, is_up);
+                        }
+                        MouseMirrorMsg::Mouse {
+                            message: WM_MOUSEMOVE,
+                            mut x,
+                            mut y,
+                            mut mouse_data,
+                        } => {
+                            // Coalesce burst of queued WM_MOUSEMOVE events to the latest coordinates.
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    MouseMirrorMsg::Mouse {
+                                        message: WM_MOUSEMOVE,
+                                        x: nx,
+                                        y: ny,
+                                        mouse_data: nd,
+                                    } => {
+                                        x = nx;
+                                        y = ny;
+                                        mouse_data = nd;
+                                    }
+                                    other => {
+                                        buffered = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            let interval_ms = rt.config.move_interval_ms.min(50);
+                            if interval_ms > 0
+                                && rt.last_move_sent_at.elapsed()
+                                    < Duration::from_millis(interval_ms as u64)
+                                && buffered.is_none()
+                            {
+                                throttled_move = Some((x, y, mouse_data));
+                            } else {
+                                throttled_move = None;
+                                rt.handle_mouse(WM_MOUSEMOVE, x, y, mouse_data);
+                            }
+                        }
+                        MouseMirrorMsg::Mouse {
+                            message,
+                            x,
+                            y,
+                            mouse_data,
+                        } => {
+                            if let Some((mx, my, mdata)) = throttled_move.take() {
+                                rt.handle_mouse(WM_MOUSEMOVE, mx, my, mdata);
+                            }
+                            rt.handle_mouse(message, x, y, mouse_data);
+                        }
+                    }
+                }
+            });
+            tx
+        })
+    }
+
+    #[inline]
+    fn enqueue_mouse_mirror_event(message: u32, x: i32, y: i32, mouse_data: u32) {
+        if let Some(tx) = MOUSE_MIRROR_TX.get() {
+            let _ = tx.send(MouseMirrorMsg::Mouse {
+                message,
+                x,
+                y,
+                mouse_data,
+            });
+        }
+    }
+
+    #[inline]
+    fn enqueue_key_mirror_event(vk: u32, scan: u32, flags: u32, is_down: bool, is_up: bool) {
+        if let Some(tx) = MOUSE_MIRROR_TX.get() {
+            let _ = tx.send(MouseMirrorMsg::Key {
+                vk,
+                scan,
+                flags,
+                is_down,
+                is_up,
+            });
+        }
+    }
+
+    fn toggle_quick_mouse_mirror_from_hotkey() {
+        let (enabled, mirror_keyboard) = {
+            let mut hook_state = HOOK_STATE.lock();
+            hook_state.quick_mouse_mirror_enabled = !hook_state.quick_mouse_mirror_enabled;
+            (
+                hook_state.quick_mouse_mirror_enabled,
+                hook_state.quick_mouse_mirror_keyboard,
+            )
+        };
+        QUICK_MOUSE_MIRROR_ACTIVE.store(enabled, Ordering::Release);
+        QUICK_MOUSE_MIRROR_KEYBOARD_ACTIVE
+            .store(enabled && mirror_keyboard, Ordering::Release);
+        let _ = mouse_mirror_sender().send(MouseMirrorMsg::SetEnabled(enabled));
+        let status = if enabled {
+            "Mouse mirror enabled.".to_owned()
+        } else {
+            "Mouse mirror disabled.".to_owned()
+        };
+        send_ui_command(UiCommand::QuickMouseMirrorEnabled(enabled, status));
+        request_ui_repaint();
+    }
+
     fn send_arduino_relative_move_packet(dx: i32, dy: i32) -> Result<()> {
         let dx = dx.clamp(i16::MIN as i32, i16::MAX as i32);
         let dy = dy.clamp(i16::MIN as i32, i16::MAX as i32);
@@ -41901,6 +42631,20 @@ mod fallback {
             custom_x: i32,
             custom_y: i32,
         },
+        UpdateQuickMouseMirrorConfig {
+            enabled: bool,
+            hotkey: Option<HotkeyBinding>,
+            source_window: String,
+            target_windows: Vec<String>,
+            auto_same_title: bool,
+            scale_coords: bool,
+            mirror_hover: bool,
+            mirror_right_middle: bool,
+            mirror_scroll: bool,
+            mirror_keyboard: bool,
+            require_source_focus: bool,
+            move_interval_ms: u32,
+        },
         SetUiVisible(bool),
         SetTrayIconVisible(bool),
         Exit,
@@ -41919,6 +42663,7 @@ mod fallback {
             startup_state_needs_cjk_fallback: bool,
         },
         VisionFinished(String),
+        QuickMouseMirrorEnabled(bool, String),
         EspCalibrationUpdated {
             preset_id: u32,
             result: Option<crate::model::EspCalibrationResult>,
@@ -42411,6 +43156,48 @@ mod tests {
             "Android 2 (0xDEAD)",
             false,
         ));
+    }
+
+    #[test]
+    fn test_map_mirror_point_scaled_unscaled_and_drag_clamp() {
+        use super::windows_overlay::map_mirror_point;
+
+        let src = (100, 50, 800, 600);
+        let dst_same = (1000, 50, 800, 600);
+        let dst_scaled = (1000, 100, 1600, 1200);
+
+        // Identical client dimensions map 1:1 with zero rounding drift
+        assert_eq!(
+            map_mirror_point(500, 350, src, dst_same, true, false),
+            Some((1400, 350))
+        );
+
+        // Scaled 2x client dimensions
+        assert_eq!(
+            map_mirror_point(300, 200, src, dst_scaled, true, false),
+            Some((1400, 400))
+        );
+
+        // Unscaled (1:1 offset) into larger target
+        assert_eq!(
+            map_mirror_point(300, 200, src, dst_scaled, false, false),
+            Some((1200, 250))
+        );
+
+        // Click outside source client area (e.g. titlebar) is rejected when not dragging
+        assert_eq!(map_mirror_point(300, 30, src, dst_same, true, false), None);
+
+        // Ongoing drag outside source bounds clamps to target bounds instead of dropping UP/MOVE
+        assert_eq!(
+            map_mirror_point(50, 1200, src, dst_same, true, true),
+            Some((1000, 649))
+        );
+
+        // Zero-sized window bounds fail gracefully
+        assert_eq!(
+            map_mirror_point(100, 50, src, (0, 0, 0, 600), true, false),
+            None
+        );
     }
 }
 

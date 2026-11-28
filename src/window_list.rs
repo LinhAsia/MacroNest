@@ -122,8 +122,10 @@ mod windows_impl {
         (process_id != 0).then_some(process_id)
     }
 
-    pub fn window_client_bounds(selector: Option<&str>) -> Option<(i32, i32, i32, i32)> {
-        let hwnd = find_window_handle(selector)?;
+    pub fn window_client_bounds_for_hwnd(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+            return None;
+        }
         let rect = unsafe { client_rect_on_screen(hwnd)? };
         Some((
             rect.left,
@@ -131,6 +133,11 @@ mod windows_impl {
             rect.right - rect.left,
             rect.bottom - rect.top,
         ))
+    }
+
+    pub fn window_client_bounds(selector: Option<&str>) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = find_window_handle(selector)?;
+        window_client_bounds_for_hwnd(hwnd)
     }
 
     pub fn window_at_point(screen_x: i32, screen_y: i32) -> Option<(String, (i32, i32, i32, i32))> {
