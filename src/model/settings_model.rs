@@ -87,6 +87,67 @@ fn default_quick_mouse_mirror_move_interval_ms() -> u32 {
     8
 }
 
+fn default_mouse_mirror_area_rect_val() -> f32 {
+    0.1
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseMirrorExcludedArea {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    #[serde(default = "default_mouse_mirror_area_rect_val")]
+    pub width: f32,
+    #[serde(default = "default_mouse_mirror_area_rect_val")]
+    pub height: f32,
+    #[serde(default = "default_true")]
+    pub normalized: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for MouseMirrorExcludedArea {
+    fn default() -> Self {
+        Self {
+            name: "Area 1".to_owned(),
+            x: 0.0,
+            y: 0.0,
+            width: 0.1,
+            height: 0.1,
+            normalized: true,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MouseMirrorPreset {
+    pub id: u32,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub block_drag_entering: bool,
+    pub excluded_areas: Vec<MouseMirrorExcludedArea>,
+}
+
+impl MouseMirrorPreset {
+    pub fn new(id: u32) -> Self {
+        Self {
+            id,
+            name: format!("Preset {id}"),
+            block_drag_entering: true,
+            excluded_areas: Vec::new(),
+        }
+    }
+}
+
+impl Default for MouseMirrorPreset {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MemoryDumpStride {
     #[default]
@@ -1144,6 +1205,12 @@ pub struct AppState {
     pub quick_mouse_mirror_require_source_focus: bool,
     #[serde(default = "default_quick_mouse_mirror_move_interval_ms")]
     pub quick_mouse_mirror_move_interval_ms: u32,
+    #[serde(default)]
+    pub quick_mouse_mirror_bidirectional: bool,
+    #[serde(default)]
+    pub quick_mouse_mirror_active_preset_id: Option<u32>,
+    #[serde(default)]
+    pub quick_mouse_mirror_presets: Vec<MouseMirrorPreset>,
 }
 
 impl AppState {
@@ -1543,6 +1610,9 @@ impl Default for AppState {
             quick_mouse_mirror_keyboard: false,
             quick_mouse_mirror_require_source_focus: true,
             quick_mouse_mirror_move_interval_ms: default_quick_mouse_mirror_move_interval_ms(),
+            quick_mouse_mirror_bidirectional: false,
+            quick_mouse_mirror_active_preset_id: None,
+            quick_mouse_mirror_presets: Vec::new(),
         }
     }
 }
@@ -1587,6 +1657,9 @@ mod tests {
         assert!(!state.quick_mouse_mirror_keyboard);
         assert!(state.quick_mouse_mirror_require_source_focus);
         assert_eq!(state.quick_mouse_mirror_move_interval_ms, 8);
+        assert!(!state.quick_mouse_mirror_bidirectional);
+        assert!(state.quick_mouse_mirror_active_preset_id.is_none());
+        assert!(state.quick_mouse_mirror_presets.is_empty());
     }
 
     #[test]

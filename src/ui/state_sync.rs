@@ -484,37 +484,56 @@ impl CrosshairApp {
     }
 
     pub(crate) fn sync_quick_mouse_mirror_config(&mut self) {
-        let config = (
-            self.state.quick_mouse_mirror_enabled,
-            self.state.quick_mouse_mirror_hotkey.clone(),
-            self.state.quick_mouse_mirror_source_window.clone(),
-            self.state.quick_mouse_mirror_target_windows.clone(),
-            self.state.quick_mouse_mirror_auto_same_title,
-            self.state.quick_mouse_mirror_scale_coords,
-            self.state.quick_mouse_mirror_hover,
-            self.state.quick_mouse_mirror_right_middle,
-            self.state.quick_mouse_mirror_scroll,
-            self.state.quick_mouse_mirror_keyboard,
-            self.state.quick_mouse_mirror_require_source_focus,
-            self.state.quick_mouse_mirror_move_interval_ms,
-        );
+        let active_preset = self
+            .state
+            .quick_mouse_mirror_active_preset_id
+            .and_then(|id| {
+                self.state
+                    .quick_mouse_mirror_presets
+                    .iter()
+                    .find(|p| p.id == id)
+            });
+        let block_drag_entering = active_preset.map_or(true, |p| p.block_drag_entering);
+        let excluded_areas = active_preset
+            .map(|p| p.excluded_areas.clone())
+            .unwrap_or_default();
+        let config = super::QuickMouseMirrorSyncState {
+            enabled: self.state.quick_mouse_mirror_enabled,
+            hotkey: self.state.quick_mouse_mirror_hotkey.clone(),
+            source_window: self.state.quick_mouse_mirror_source_window.clone(),
+            target_windows: self.state.quick_mouse_mirror_target_windows.clone(),
+            auto_same_title: self.state.quick_mouse_mirror_auto_same_title,
+            scale_coords: self.state.quick_mouse_mirror_scale_coords,
+            mirror_hover: self.state.quick_mouse_mirror_hover,
+            mirror_right_middle: self.state.quick_mouse_mirror_right_middle,
+            mirror_scroll: self.state.quick_mouse_mirror_scroll,
+            mirror_keyboard: self.state.quick_mouse_mirror_keyboard,
+            require_source_focus: self.state.quick_mouse_mirror_require_source_focus,
+            move_interval_ms: self.state.quick_mouse_mirror_move_interval_ms,
+            bidirectional: self.state.quick_mouse_mirror_bidirectional,
+            block_drag_entering,
+            excluded_areas,
+        };
         Self::sync_overlay_command_with_state_if_changed(
             &self.overlay_tx,
             config,
             &mut self.last_synced_quick_mouse_mirror_config,
             |config| OverlayCommand::UpdateQuickMouseMirrorConfig {
-                enabled: config.0,
-                hotkey: config.1.clone(),
-                source_window: config.2.clone(),
-                target_windows: config.3.clone(),
-                auto_same_title: config.4,
-                scale_coords: config.5,
-                mirror_hover: config.6,
-                mirror_right_middle: config.7,
-                mirror_scroll: config.8,
-                mirror_keyboard: config.9,
-                require_source_focus: config.10,
-                move_interval_ms: config.11,
+                enabled: config.enabled,
+                hotkey: config.hotkey.clone(),
+                source_window: config.source_window.clone(),
+                target_windows: config.target_windows.clone(),
+                auto_same_title: config.auto_same_title,
+                scale_coords: config.scale_coords,
+                mirror_hover: config.mirror_hover,
+                mirror_right_middle: config.mirror_right_middle,
+                mirror_scroll: config.mirror_scroll,
+                mirror_keyboard: config.mirror_keyboard,
+                require_source_focus: config.require_source_focus,
+                move_interval_ms: config.move_interval_ms,
+                bidirectional: config.bidirectional,
+                block_drag_entering: config.block_drag_entering,
+                excluded_areas: config.excluded_areas.clone(),
             },
         );
     }

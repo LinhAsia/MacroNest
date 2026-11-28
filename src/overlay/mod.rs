@@ -2245,6 +2245,9 @@ mod windows_overlay {
             mirror_keyboard: bool,
             require_source_focus: bool,
             move_interval_ms: u32,
+            bidirectional: bool,
+            block_drag_entering: bool,
+            excluded_areas: Vec<crate::model::MouseMirrorExcludedArea>,
         },
     }
 
@@ -2675,6 +2678,14 @@ mod windows_overlay {
         },
         SetMacrosMasterEnabled(bool, String),
         QuickMouseMirrorEnabled(bool, String),
+        MouseMirrorAreaSelected {
+            preset_id: u32,
+            area_index: Option<usize>,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        },
         MousePathRecordingStarted(u32, String),
         MousePathRecordingFinished(u32, Vec<MousePathEvent>, String),
         MousePathDrawCaptureCancelled(String),
@@ -10813,6 +10824,9 @@ mod windows_overlay {
                     mirror_keyboard,
                     require_source_focus,
                     move_interval_ms,
+                    bidirectional,
+                    block_drag_entering,
+                    excluded_areas,
                 } => {
                     {
                         let mut hook_state = HOOK_STATE.lock();
@@ -10835,6 +10849,9 @@ mod windows_overlay {
                         mirror_keyboard,
                         require_source_focus,
                         move_interval_ms,
+                        bidirectional,
+                        block_drag_entering,
+                        excluded_areas,
                     }));
                 }
 
@@ -38040,6 +38057,91 @@ mod windows_overlay {
         mirror_keyboard: bool,
         require_source_focus: bool,
         move_interval_ms: u32,
+        bidirectional: bool,
+        block_drag_entering: bool,
+        excluded_areas: Vec<crate::model::MouseMirrorExcludedArea>,
+    }
+
+    pub(crate) fn is_point_excluded(
+        screen_x: i32,
+        screen_y: i32,
+        src_bounds: (i32, i32, i32, i32),
+        areas: &[crate::model::MouseMirrorExcludedArea],
+    ) -> bool {
+        let (sx, sy, sw, sh) = src_bounds;
+        if sw <= 0 || sh <= 0 || areas.is_empty() {
+            return false;
+        }
+        let rel_x = (screen_x - sx) as f32;
+        let rel_y = (screen_y - sy) as f32;
+        let nx = rel_x / sw as f32;
+        let ny = rel_y / sh as f32;
+
+        areas.iter().any(|area| {
+            if !area.enabled || area.width <= 0.0 || area.height <= 0.0 {
+                return false;
+            }
+            if area.normalized {
+                nx >= area.x
+                    && nx <= area.x + area.width
+                    && ny >= area.y
+                    && ny <= area.y + area.height
+            } else {
+                rel_x >= area.x
+                    && rel_x <= area.x + area.width
+                    && rel_y >= area.y
+                    && rel_y <= area.y + area.height
+            }
+        })
+    }
+
+    pub(crate) fn compute_bidirectional_targets<T: Copy + PartialEq>(
+        active_id: T,
+        configured_src: Option<T>,
+        configured_targets: &[T],
+        auto_same_title_peers: &[T],
+        bidirectional: bool,
+    ) -> Option<Vec<T>> {
+        let mut out = Vec::new();
+        let mut push_target = |id: T| {
+            if id != active_id && !out.contains(&id) {
+                out.push(id);
+            }
+        };
+
+        if bidirectional {
+            let has_explicit_group = configured_src.is_some() || !configured_targets.is_empty();
+            if has_explicit_group {
+                let in_group = configured_src == Some(active_id)
+                    || configured_targets.contains(&active_id)
+                    || auto_same_title_peers.contains(&active_id);
+                if !in_group {
+                    return None;
+                }
+                if let Some(src) = configured_src {
+                    push_target(src);
+                }
+                for &t in configured_targets {
+                    push_target(t);
+                }
+                for &p in auto_same_title_peers {
+                    push_target(p);
+                }
+                return (!out.is_empty()).then_some(out);
+            }
+        } else if let Some(src) = configured_src
+            && active_id != src
+        {
+            return None;
+        }
+
+        for &t in configured_targets {
+            push_target(t);
+        }
+        for &p in auto_same_title_peers {
+            push_target(p);
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     #[derive(Debug, Clone)]
@@ -38118,69 +38220,106 @@ mod windows_overlay {
         cur
     }
 
-    fn resolve_mirror_source_hwnd(config: &MouseMirrorConfig, click_pt: Option<POINT>) -> Option<HWND> {
-        let fg = unsafe { GetForegroundWindow() };
-        let hwnd = if config.source_window.trim().is_empty() {
-            if config.require_source_focus {
-                (!fg.0.is_null()).then_some(fg)?
-            } else if let Some(pt) = click_pt {
-                let hit = unsafe { WindowFromPoint(pt) };
-                if hit.0.is_null() {
-                    return None;
-                }
-                let root = unsafe { GetAncestor(hit, GA_ROOT) };
-                if !root.0.is_null() { root } else { hit }
-            } else {
-                (!fg.0.is_null()).then_some(fg)?
-            }
-        } else {
-            let h = crate::window_list::find_window_handle(Some(config.source_window.trim()))?;
-            if config.require_source_focus && fg != h {
-                return None;
-            }
-            h
-        };
-
-        if hwnd.0.is_null()
-            || unsafe { !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() }
-            || is_internal_app_window(hwnd)
-            || looks_like_main_ui_window(hwnd)
-        {
-            return None;
-        }
-        Some(hwnd)
+    fn is_valid_mirror_hwnd(hwnd: HWND) -> bool {
+        !hwnd.0.is_null()
+            && unsafe { IsWindow(Some(hwnd)).as_bool() && !IsIconic(hwnd).as_bool() }
+            && !is_internal_app_window(hwnd)
+            && !looks_like_main_ui_window(hwnd)
     }
 
-    fn resolve_mirror_target_hwnds(config: &MouseMirrorConfig, src_hwnd: HWND) -> Vec<HWND> {
-        let mut targets: Vec<HWND> = Vec::new();
-        let mut push_if_valid = |hwnd: HWND| {
-            if hwnd.0.is_null()
-                || hwnd == src_hwnd
-                || unsafe { !IsWindow(Some(hwnd)).as_bool() || IsIconic(hwnd).as_bool() }
-                || is_internal_app_window(hwnd)
-                || looks_like_main_ui_window(hwnd)
-                || targets.contains(&hwnd)
-            {
-                return;
+    fn resolve_mirror_active_hwnd(config: &MouseMirrorConfig, click_pt: Option<POINT>) -> Option<HWND> {
+        let fg = unsafe { GetForegroundWindow() };
+        let hwnd = if config.require_source_focus || click_pt.is_none() {
+            (!fg.0.is_null()).then_some(fg)?
+        } else {
+            let pt = click_pt.unwrap();
+            let hit = unsafe { WindowFromPoint(pt) };
+            if hit.0.is_null() {
+                return None;
             }
-            targets.push(hwnd);
+            let root = unsafe { GetAncestor(hit, GA_ROOT) };
+            if !root.0.is_null() { root } else { hit }
         };
+        is_valid_mirror_hwnd(hwnd).then_some(hwnd)
+    }
 
+    fn resolve_mirror_source_and_targets(
+        config: &MouseMirrorConfig,
+        click_pt: Option<POINT>,
+    ) -> Option<(HWND, Vec<HWND>)> {
+        let active_hwnd = resolve_mirror_active_hwnd(config, click_pt)?;
+        let configured_src = (!config.source_window.trim().is_empty())
+            .then(|| crate::window_list::find_window_handle(Some(config.source_window.trim())))
+            .flatten()
+            .filter(|&h| is_valid_mirror_hwnd(h));
+
+        let mut configured_targets = Vec::new();
         for selector in &config.target_windows {
-            if let Some(hwnd) = crate::window_list::find_window_handle(Some(selector)) {
-                push_if_valid(hwnd);
+            if let Some(h) = crate::window_list::find_window_handle(Some(selector))
+                && is_valid_mirror_hwnd(h)
+                && !configured_targets.contains(&h)
+            {
+                configured_targets.push(h);
             }
         }
 
+        let mut auto_same_title_peers = Vec::new();
         if config.auto_same_title {
-            if let Some(title) = crate::window_list::window_title(src_hwnd) {
-                for hwnd in crate::window_list::find_all_windows_by_candidate(&title, true) {
-                    push_if_valid(hwnd);
+            let title_anchor = configured_src.unwrap_or(active_hwnd);
+            if let Some(title) = crate::window_list::window_title(title_anchor) {
+                for h in crate::window_list::find_all_windows_by_candidate(&title, true) {
+                    if is_valid_mirror_hwnd(h) && !auto_same_title_peers.contains(&h) {
+                        auto_same_title_peers.push(h);
+                    }
                 }
             }
         }
 
-        targets
+        let targets = compute_bidirectional_targets(
+            active_hwnd,
+            configured_src,
+            &configured_targets,
+            &auto_same_title_peers,
+            config.bidirectional,
+        )?;
+        Some((active_hwnd, targets))
+    }
+
+    fn resolve_mirror_targets_for_src(config: &MouseMirrorConfig, src_hwnd: HWND) -> Vec<HWND> {
+        let configured_src = (!config.source_window.trim().is_empty())
+            .then(|| crate::window_list::find_window_handle(Some(config.source_window.trim())))
+            .flatten()
+            .filter(|&h| is_valid_mirror_hwnd(h));
+
+        let mut configured_targets = Vec::new();
+        for selector in &config.target_windows {
+            if let Some(h) = crate::window_list::find_window_handle(Some(selector))
+                && is_valid_mirror_hwnd(h)
+                && !configured_targets.contains(&h)
+            {
+                configured_targets.push(h);
+            }
+        }
+
+        let mut auto_same_title_peers = Vec::new();
+        if config.auto_same_title
+            && let Some(title) = crate::window_list::window_title(src_hwnd)
+        {
+            for h in crate::window_list::find_all_windows_by_candidate(&title, true) {
+                if is_valid_mirror_hwnd(h) && !auto_same_title_peers.contains(&h) {
+                    auto_same_title_peers.push(h);
+                }
+            }
+        }
+
+        compute_bidirectional_targets(
+            src_hwnd,
+            configured_src,
+            &configured_targets,
+            &auto_same_title_peers,
+            config.bidirectional,
+        )
+        .unwrap_or_default()
     }
 
     struct MouseMirrorRuntime {
@@ -38295,16 +38434,20 @@ mod windows_overlay {
                 }
             }
 
-            let src_hwnd = if clamp_to_bounds {
-                match self.drag_src_hwnd {
+            let (src_hwnd, targets) = if clamp_to_bounds {
+                let h = match self.drag_src_hwnd {
                     Some(h) if unsafe { IsWindow(Some(h)).as_bool() } => h,
                     _ => {
                         self.release_all_drag_buttons();
                         return;
                     }
-                }
+                };
+                let targets = resolve_mirror_targets_for_src(&self.config, h);
+                (h, targets)
             } else {
-                let Some(h) = resolve_mirror_source_hwnd(&self.config, Some(POINT { x, y })) else {
+                let Some((h, targets)) =
+                    resolve_mirror_source_and_targets(&self.config, Some(POINT { x, y }))
+                else {
                     return;
                 };
                 if is_down || is_wheel {
@@ -38317,7 +38460,7 @@ mod windows_overlay {
                         }
                     }
                 }
-                h
+                (h, targets)
             };
 
             let Some(src_bounds) = crate::window_list::window_client_bounds_for_hwnd(src_hwnd) else {
@@ -38327,7 +38470,7 @@ mod windows_overlay {
                 return;
             };
 
-            // Quick early bounds check before enumerating targets
+            // Quick early bounds check before excluded-area / target dispatch
             if !clamp_to_bounds {
                 let (sx, sy, sw, sh) = src_bounds;
                 if x < sx || y < sy || x >= sx + sw || y >= sy + sh {
@@ -38335,7 +38478,20 @@ mod windows_overlay {
                 }
             }
 
-            let targets = resolve_mirror_target_hwnds(&self.config, src_hwnd);
+            if !self.config.excluded_areas.is_empty() {
+                let point_excluded = is_point_excluded(x, y, src_bounds, &self.config.excluded_areas);
+                if point_excluded {
+                    if is_move && self.active_drag_buttons != 0 {
+                        if self.config.block_drag_entering {
+                            self.release_all_drag_buttons();
+                            return;
+                        }
+                    } else if !is_up {
+                        return;
+                    }
+                }
+            }
+
             if targets.is_empty() {
                 if is_up {
                     let (mask, _) = button_mask.unwrap();
@@ -38435,10 +38591,10 @@ mod windows_overlay {
             if !self.config.enabled || !self.config.mirror_keyboard || (!is_down && !is_up) {
                 return;
             }
-            let Some(src_hwnd) = resolve_mirror_source_hwnd(&self.config, None) else {
+            let Some((_src_hwnd, targets)) = resolve_mirror_source_and_targets(&self.config, None)
+            else {
                 return;
             };
-            let targets = resolve_mirror_target_hwnds(&self.config, src_hwnd);
             if targets.is_empty() {
                 return;
             }
@@ -42644,6 +42800,9 @@ mod fallback {
             mirror_keyboard: bool,
             require_source_focus: bool,
             move_interval_ms: u32,
+            bidirectional: bool,
+            block_drag_entering: bool,
+            excluded_areas: Vec<crate::model::MouseMirrorExcludedArea>,
         },
         SetUiVisible(bool),
         SetTrayIconVisible(bool),
@@ -42664,6 +42823,14 @@ mod fallback {
         },
         VisionFinished(String),
         QuickMouseMirrorEnabled(bool, String),
+        MouseMirrorAreaSelected {
+            preset_id: u32,
+            area_index: Option<usize>,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        },
         EspCalibrationUpdated {
             preset_id: u32,
             result: Option<crate::model::EspCalibrationResult>,
@@ -43196,6 +43363,72 @@ mod tests {
         // Zero-sized window bounds fail gracefully
         assert_eq!(
             map_mirror_point(100, 50, src, (0, 0, 0, 600), true, false),
+            None
+        );
+    }
+
+    #[test]
+    fn test_mouse_mirror_excluded_areas_and_bidirectional() {
+        use super::windows_overlay::{compute_bidirectional_targets, is_point_excluded};
+        use crate::model::MouseMirrorExcludedArea;
+
+        let bounds = (100, 50, 1000, 500);
+        let areas = vec![
+            MouseMirrorExcludedArea {
+                name: "Corner".to_owned(),
+                x: 0.8,
+                y: 0.0,
+                width: 0.2,
+                height: 0.2,
+                normalized: true,
+                enabled: true,
+            },
+            MouseMirrorExcludedArea {
+                name: "Disabled".to_owned(),
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+                normalized: true,
+                enabled: false,
+            },
+            MouseMirrorExcludedArea {
+                name: "PixelBox".to_owned(),
+                x: 10.0,
+                y: 20.0,
+                width: 40.0,
+                height: 30.0,
+                normalized: false,
+                enabled: true,
+            },
+        ];
+
+        // Inside normalized corner [900..1100, 50..150]
+        assert!(is_point_excluded(950, 100, bounds, &areas));
+        // Inside disabled area only -> not excluded
+        assert!(!is_point_excluded(200, 100, bounds, &areas));
+        // Inside pixel box [110..150, 70..100]
+        assert!(is_point_excluded(125, 85, bounds, &areas));
+        // Normal play area -> allowed
+        assert!(!is_point_excluded(500, 300, bounds, &areas));
+
+        // Bidirectional routing: Android 1 (1), Android 2 (2), Android 3 (3), Discord (99)
+        assert_eq!(
+            compute_bidirectional_targets(1, Some(1), &[2, 3], &[], true),
+            Some(vec![2, 3])
+        );
+        assert_eq!(
+            compute_bidirectional_targets(2, Some(1), &[2, 3], &[], true),
+            Some(vec![1, 3])
+        );
+        assert_eq!(
+            compute_bidirectional_targets(99, Some(1), &[2, 3], &[], true),
+            None
+        );
+
+        // One-way routing rejects clicks from target 2
+        assert_eq!(
+            compute_bidirectional_targets(2, Some(1), &[2, 3], &[], false),
             None
         );
     }
