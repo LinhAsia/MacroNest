@@ -762,6 +762,8 @@ pub struct CrosshairApp {
     )>,
     last_synced_quick_mouse_mirror_config: Option<QuickMouseMirrorSyncState>,
     mouse_mirror_advanced_open: bool,
+    mouse_mirror_preview_window: String,
+    mouse_mirror_selected_area: Option<usize>,
     last_synced_macro_master_hotkey: Option<Option<HotkeyBinding>>,
     last_synced_macros_master_enabled: Option<bool>,
     last_synced_windows_key_locked: Option<bool>,
@@ -1248,6 +1250,8 @@ impl CrosshairApp {
             focus_groq_api_key_pending: false,
             advanced_settings_open: false,
             mouse_mirror_advanced_open: false,
+            mouse_mirror_preview_window: String::new(),
+            mouse_mirror_selected_area: None,
             downloaded_tools_open: false,
             zoom_preview_cache: HashMap::new(),
             vision_preview_cache: HashMap::new(),
@@ -6636,8 +6640,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_bidirectional,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Bidirectional (swing both ways)",
-                                            "Hai chiều (đồng bộ qua lại)",
+                                            "Bidirectional",
+                                            "Hai chiều",
                                         ))
                                         .size(10.5),
                                     )
@@ -6647,8 +6651,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_auto_same_title,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Auto-sync same title windows",
-                                            "Tự đồng bộ cửa sổ trùng tên",
+                                            "Same title",
+                                            "Trùng tên",
                                         ))
                                         .size(10.5),
                                     )
@@ -6658,8 +6662,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_scale_coords,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Scale coordinates to target size",
-                                            "Co giãn tọa độ theo kích thước",
+                                            "Scale to target",
+                                            "Co giãn theo đích",
                                         ))
                                         .size(10.5),
                                     )
@@ -6669,8 +6673,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_require_source_focus,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Only when source focused",
-                                            "Chỉ khi cửa sổ nguồn focus",
+                                            "Source focus only",
+                                            "Chỉ khi nguồn focus",
                                         ))
                                         .size(10.5),
                                     )
@@ -6680,8 +6684,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_hover,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Mirror hover move (no click)",
-                                            "Đồng bộ di chuột khi chưa nhấn",
+                                            "Hover move",
+                                            "Di chuột không nhấn",
                                         ))
                                         .size(10.5),
                                     )
@@ -6691,8 +6695,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_right_middle,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Mirror right / middle / side",
-                                            "Đồng bộ chuột phải / giữa / hông",
+                                            "Right / Mid / Side",
+                                            "Phải / Giữa / Hông",
                                         ))
                                         .size(10.5),
                                     )
@@ -6702,8 +6706,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_scroll,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Mirror scroll wheel",
-                                            "Đồng bộ cuộn chuột",
+                                            "Scroll wheel",
+                                            "Cuộn chuột",
                                         ))
                                         .size(10.5),
                                     )
@@ -6713,8 +6717,8 @@ impl CrosshairApp {
                                         &mut self.state.quick_mouse_mirror_keyboard,
                                         RichText::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Mirror keyboard",
-                                            "Đồng bộ bàn phím",
+                                            "Keyboard",
+                                            "Bàn phím",
                                         ))
                                         .size(10.5),
                                     )
@@ -6740,8 +6744,8 @@ impl CrosshairApp {
                                 ui.label(
                                     RichText::new(Self::tr_lang(
                                         self.state.ui_language,
-                                        "Preset (Prohibited Areas)",
-                                        "Preset (Vùng cấm)",
+                                        "Preset",
+                                        "Preset",
                                     ))
                                     .size(10.0),
                                 );
@@ -6758,8 +6762,8 @@ impl CrosshairApp {
                                     .unwrap_or_else(|| {
                                         Self::tr_lang(
                                             self.state.ui_language,
-                                            "Default (No prohibited areas)",
-                                            "Mặc định (Không có vùng cấm)",
+                                            "Default",
+                                            "Mặc định",
                                         )
                                         .to_owned()
                                     });
@@ -6776,8 +6780,8 @@ impl CrosshairApp {
                                             None,
                                             Self::tr_lang(
                                                 self.state.ui_language,
-                                                "Default (No prohibited areas)",
-                                                "Mặc định (Không có vùng cấm)",
+                                                "Default",
+                                                "Mặc định",
                                             ),
                                         )
                                         .clicked();
@@ -6806,8 +6810,8 @@ impl CrosshairApp {
                                         [186.0, 22.0],
                                         Button::new(Self::tr_lang(
                                             self.state.ui_language,
-                                            "Advanced Settings (Presets)...",
-                                            "Cài đặt nâng cao (Presets)...",
+                                            "Presets & Areas...",
+                                            "Preset & Vùng cấm...",
                                         )),
                                     )
                                     .clicked()
@@ -17230,201 +17234,37 @@ impl CrosshairApp {
         });
     }
 
-    pub(crate) fn screen_rect_to_excluded_area(
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        client_bounds: Option<(i32, i32, i32, i32)>,
+    pub(crate) fn normalized_area_from_canvas_drag(
+        p0: egui::Pos2,
+        p1: egui::Pos2,
+        draw_rect: egui::Rect,
         area_name: String,
-    ) -> MouseMirrorExcludedArea {
-        if let Some((wx, wy, ww, wh)) = client_bounds
-            && ww > 0
-            && wh > 0
-        {
-            let nx = ((x - wx) as f32 / ww as f32).clamp(0.0, 1.0);
-            let ny = ((y - wy) as f32 / wh as f32).clamp(0.0, 1.0);
-            let nw = (width as f32 / ww as f32).clamp(0.005, (1.0 - nx).max(0.005));
-            let nh = (height as f32 / wh as f32).clamp(0.005, (1.0 - ny).max(0.005));
-            MouseMirrorExcludedArea {
-                name: area_name,
-                x: nx,
-                y: ny,
-                width: nw,
-                height: nh,
-                normalized: true,
-                enabled: true,
-            }
-        } else {
-            MouseMirrorExcludedArea {
-                name: area_name,
-                x: x as f32,
-                y: y as f32,
-                width: width.max(1) as f32,
-                height: height.max(1) as f32,
-                normalized: false,
-                enabled: true,
-            }
+    ) -> Option<MouseMirrorExcludedArea> {
+        let rw = draw_rect.width();
+        let rh = draw_rect.height();
+        if rw <= 0.0 || rh <= 0.0 {
+            return None;
         }
-    }
-
-    fn begin_mouse_mirror_area_select(
-        &mut self,
-        ctx: &egui::Context,
-        preset_id: u32,
-        area_index: Option<usize>,
-    ) {
-        if self.native_capture_in_progress {
-            return;
+        let x0 = ((p0.x - draw_rect.left()) / rw).clamp(0.0, 1.0);
+        let y0 = ((p0.y - draw_rect.top()) / rh).clamp(0.0, 1.0);
+        let x1 = ((p1.x - draw_rect.left()) / rw).clamp(0.0, 1.0);
+        let y1 = ((p1.y - draw_rect.top()) / rh).clamp(0.0, 1.0);
+        let left = x0.min(x1);
+        let top = y0.min(y1);
+        let width = (x1 - x0).abs();
+        let height = (y1 - y0).abs();
+        if width < 0.01 || height < 0.01 {
+            return None;
         }
-        self.native_capture_in_progress = true;
-
-        #[cfg(windows)]
-        unsafe {
-            if let Some(hwnd) = crate::overlay::find_app_ui_window_for_ui_thread() {
-                use windows::Win32::UI::WindowsAndMessaging::ShowWindow;
-                let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
-            }
-        }
-
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        let _ = self.overlay_tx.send(OverlayCommand::SetUiVisible(false));
-        crate::overlay::wake_command_queue();
-
-        let ui_tx = self.ui_tx.clone();
-        let egui_ctx = ctx.clone();
-        let ui_language = self.state.ui_language;
-
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(60));
-
-            let (left, top, width, height) = crate::window_list::virtual_screen_bounds();
-            let result = if let Some(capture) =
-                crate::window_list::capture_virtual_screen_region(left, top, width, height)
-            {
-                let mode = crate::overlay::native_capture::NativeCaptureMode::RegionSelect {
-                    kind: crate::overlay::native_capture::RegionSelectKind::MouseMirrorExcludedArea,
-                    ui_language,
-                    hold_hotkey: None,
-                };
-                crate::overlay::native_capture::run_capture_overlay(
-                    capture,
-                    left,
-                    top,
-                    width,
-                    height,
-                    mode,
-                )
-            } else {
-                crate::overlay::native_capture::NativeCaptureResult::Cancelled
-            };
-
-            if let crate::overlay::native_capture::NativeCaptureResult::SelectedRegion {
-                x,
-                y,
-                width: w,
-                height: h,
-            } = result
-                && w >= 4
-                && h >= 4
-            {
-                let _ = ui_tx.send(UiCommand::MouseMirrorAreaSelected {
-                    preset_id,
-                    area_index,
-                    x,
-                    y,
-                    width: w,
-                    height: h,
-                });
-            }
-
-            #[cfg(windows)]
-            unsafe {
-                if let Some(hwnd) = crate::overlay::find_app_ui_window_for_ui_thread() {
-                    use windows::Win32::UI::WindowsAndMessaging::{
-                        SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-                    };
-                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-                    let _ = SetForegroundWindow(hwnd);
-                }
-            }
-
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let _ = ui_tx.send(UiCommand::NativeInstantCaptureFinished {
-                was_minimized: false,
-            });
-            egui_ctx.request_repaint();
-        });
-    }
-
-    fn apply_picked_mouse_mirror_area(
-        &mut self,
-        preset_id: u32,
-        area_index: Option<usize>,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) {
-        let center_x = x + width / 2;
-        let center_y = y + height / 2;
-        let mut client_bounds = None;
-
-        // Prefer matching configured source or target windows if the drawn center lies inside their client area
-        let mut candidate_selectors = Vec::new();
-        if !self.state.quick_mouse_mirror_source_window.trim().is_empty() {
-            candidate_selectors.push(self.state.quick_mouse_mirror_source_window.clone());
-        }
-        candidate_selectors.extend(self.state.quick_mouse_mirror_target_windows.iter().cloned());
-        for selector in &candidate_selectors {
-            if let Some((bx, by, bw, bh)) =
-                crate::window_list::window_client_bounds(Some(selector.as_str()))
-                && center_x >= bx
-                && center_x < bx + bw
-                && center_y >= by
-                && center_y < by + bh
-            {
-                client_bounds = Some((bx, by, bw, bh));
-                break;
-            }
-        }
-        if client_bounds.is_none() {
-            if let Some((_, bounds)) = crate::window_list::window_at_point(center_x, center_y) {
-                client_bounds = Some(bounds);
-            }
-        }
-
-        let Some(preset) = self
-            .state
-            .quick_mouse_mirror_presets
-            .iter_mut()
-            .find(|p| p.id == preset_id)
-        else {
-            return;
-        };
-        let default_name = area_index
-            .and_then(|idx| preset.excluded_areas.get(idx))
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| format!("Area {}", preset.excluded_areas.len() + 1));
-        let area = Self::screen_rect_to_excluded_area(
-            x,
-            y,
+        Some(MouseMirrorExcludedArea {
+            name: area_name,
+            x: left,
+            y: top,
             width,
             height,
-            client_bounds,
-            default_name,
-        );
-        if let Some(idx) = area_index
-            && idx < preset.excluded_areas.len()
-        {
-            preset.excluded_areas[idx] = area;
-        } else {
-            preset.excluded_areas.push(area);
-        }
-        self.state.quick_mouse_mirror_active_preset_id = Some(preset_id);
-        self.sync_quick_mouse_mirror_config();
-        self.persist();
-        self.status = "Saved prohibited area to Mouse Mirror preset.".to_owned();
+            normalized: true,
+            enabled: true,
+        })
     }
 
     fn next_mouse_mirror_preset_id(&self) -> u32 {
@@ -17445,9 +17285,34 @@ impl CrosshairApp {
             self.mouse_mirror_advanced_open = false;
             return;
         }
+
+        self.prime_open_windows_if_empty();
+        if self.mouse_mirror_preview_window.is_empty() {
+            if !self.state.quick_mouse_mirror_source_window.is_empty() {
+                self.mouse_mirror_preview_window =
+                    self.state.quick_mouse_mirror_source_window.clone();
+            } else if let Some(first_target) =
+                self.state.quick_mouse_mirror_target_windows.first()
+            {
+                self.mouse_mirror_preview_window = first_target.clone();
+            } else if let Some(first_open) = self.open_window_infos.first() {
+                self.mouse_mirror_preview_window = first_open.selector.clone();
+            }
+        }
+
+        const MIRROR_PREVIEW_CACHE_ID: u32 = 300_000;
+        let preview_target = (!self.mouse_mirror_preview_window.trim().is_empty())
+            .then(|| self.mouse_mirror_preview_window.clone());
+        let preview = if let Some(ref target) = preview_target {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            self.pin_preview_for_target(ctx, MIRROR_PREVIEW_CACHE_ID, Some(target), &[], false)
+        } else {
+            None
+        };
+
         let backdrop_clicked = self.render_modal_backdrop(ctx, true);
         let (panel_size, panel_pos) =
-            Self::centered_modal_placement(ctx, vec2(660.0, 560.0), vec2(520.0, 420.0));
+            Self::centered_modal_placement(ctx, vec2(660.0, 620.0), vec2(540.0, 480.0));
         let modal_rect = egui::Rect::from_min_size(panel_pos, panel_size);
         let mut close_request = false;
         if backdrop_clicked {
@@ -17460,14 +17325,29 @@ impl CrosshairApp {
                 close_request = true;
             }
         }
-        let inner_margin = 18.0;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum AreaDragMode {
+            None,
+            Create,
+            Move(usize),
+            TopLeft(usize),
+            TopRight(usize),
+            BottomLeft(usize),
+            BottomRight(usize),
+            Left(usize),
+            Right(usize),
+            Top(usize),
+            Bottom(usize),
+        }
+
+        let inner_margin = 16.0;
         let content_size = vec2(
             (panel_size.x - inner_margin * 2.0).max(0.0),
             (panel_size.y - inner_margin * 2.0).max(0.0),
         );
         let language = self.state.ui_language;
         let mut changed = false;
-        let mut pick_request: Option<(u32, Option<usize>)> = None;
 
         egui::Area::new(egui::Id::new("mouse_mirror_advanced_modal"))
             .order(Order::Foreground)
@@ -17490,7 +17370,7 @@ impl CrosshairApp {
                         spread: 0,
                         color: Color32::from_rgba_premultiplied(12, 12, 16, 72),
                     })
-                    .corner_radius(20.0)
+                    .corner_radius(18.0)
                     .inner_margin(Margin::same(inner_margin as i8))
                     .show(ui, |ui| {
                         ui.set_min_size(content_size);
@@ -17502,8 +17382,8 @@ impl CrosshairApp {
                                 ui.label(
                                     RichText::new(Self::tr_lang(
                                         language,
-                                        "Mouse Mirror — Advanced Presets & Prohibited Areas",
-                                        "Đồng bộ chuột — Preset & Vùng cấm nâng cao",
+                                        "Mouse Mirror — Presets",
+                                        "Đồng bộ chuột — Presets",
                                     ))
                                     .size(14.5)
                                     .strong(),
@@ -17513,8 +17393,8 @@ impl CrosshairApp {
                                     |ui| {
                                         if ui
                                             .add_sized(
-                                                [34.0, 28.0],
-                                                Button::new(Self::material_icon_text(0xe5cd, 18.0)),
+                                                [32.0, 26.0],
+                                                Button::new(Self::material_icon_text(0xe5cd, 17.0)),
                                             )
                                             .clicked()
                                         {
@@ -17524,18 +17404,10 @@ impl CrosshairApp {
                                 );
                             });
                             ui.separator();
-                            ui.add_space(4.0);
 
-                            // Preset selector & management bar
+                            // Preset bar
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(Self::tr_lang(
-                                        language,
-                                        "Active Preset:",
-                                        "Preset đang dùng:",
-                                    ))
-                                    .strong(),
-                                );
+                                ui.label(Self::tr_lang(language, "Preset", "Preset"));
                                 let active_label = self
                                     .state
                                     .quick_mouse_mirror_active_preset_id
@@ -17547,17 +17419,12 @@ impl CrosshairApp {
                                             .map(|p| p.name.clone())
                                     })
                                     .unwrap_or_else(|| {
-                                        Self::tr_lang(
-                                            language,
-                                            "Default (No prohibited areas)",
-                                            "Mặc định (Không có vùng cấm)",
-                                        )
-                                        .to_owned()
+                                        Self::tr_lang(language, "Default", "Mặc định").to_owned()
                                     });
                                 let combo = egui::ComboBox::from_id_salt(
                                     "mouse-mirror-adv-preset-combo",
                                 )
-                                .width(220.0)
+                                .width(170.0)
                                 .selected_text(active_label)
                                 .show_ui(ui, |ui| {
                                     let mut c = false;
@@ -17565,11 +17432,7 @@ impl CrosshairApp {
                                         .selectable_value(
                                             &mut self.state.quick_mouse_mirror_active_preset_id,
                                             None,
-                                            Self::tr_lang(
-                                                language,
-                                                "Default (No prohibited areas)",
-                                                "Mặc định (Không có vùng cấm)",
-                                            ),
+                                            Self::tr_lang(language, "Default", "Mặc định"),
                                         )
                                         .clicked();
                                     for preset in &self.state.quick_mouse_mirror_presets {
@@ -17588,11 +17451,12 @@ impl CrosshairApp {
                                     c
                                 });
                                 if combo.inner.unwrap_or(false) {
+                                    self.mouse_mirror_selected_area = None;
                                     changed = true;
                                 }
 
                                 if ui
-                                    .button(Self::tr_lang(language, "+ New Preset", "+ Tạo Preset"))
+                                    .button(Self::tr_lang(language, "+ New", "+ Mới"))
                                     .clicked()
                                 {
                                     let new_id = self.next_mouse_mirror_preset_id();
@@ -17600,6 +17464,7 @@ impl CrosshairApp {
                                         .quick_mouse_mirror_presets
                                         .push(MouseMirrorPreset::new(new_id));
                                     self.state.quick_mouse_mirror_active_preset_id = Some(new_id);
+                                    self.mouse_mirror_selected_area = None;
                                     changed = true;
                                 }
 
@@ -17607,7 +17472,7 @@ impl CrosshairApp {
                                     self.state.quick_mouse_mirror_active_preset_id
                                 {
                                     if ui
-                                        .button(Self::tr_lang(language, "Duplicate", "Nhân bản"))
+                                        .button(Self::tr_lang(language, "Copy", "Nhân bản"))
                                         .clicked()
                                     {
                                         if let Some(orig) = self
@@ -17624,6 +17489,7 @@ impl CrosshairApp {
                                             self.state.quick_mouse_mirror_presets.push(copy);
                                             self.state.quick_mouse_mirror_active_preset_id =
                                                 Some(new_id);
+                                            self.mouse_mirror_selected_area = None;
                                             changed = true;
                                         }
                                     }
@@ -17635,14 +17501,68 @@ impl CrosshairApp {
                                             .quick_mouse_mirror_presets
                                             .retain(|p| p.id != active_id);
                                         self.state.quick_mouse_mirror_active_preset_id = None;
+                                        self.mouse_mirror_selected_area = None;
                                         changed = true;
                                     }
                                 }
                             });
 
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
+                            // Preview window selector (process / running window)
+                            ui.horizontal(|ui| {
+                                ui.label(Self::tr_lang(language, "Window", "Cửa sổ"));
+                                let win_label = if self.mouse_mirror_preview_window.is_empty() {
+                                    Self::tr_lang(language, "Select window", "Chọn cửa sổ")
+                                        .to_owned()
+                                } else {
+                                    Self::truncate_window_title(
+                                        &Self::quick_action_window_display(
+                                            &self.mouse_mirror_preview_window,
+                                            &self.open_window_infos,
+                                        ),
+                                        28,
+                                    )
+                                };
+                                let win_combo = egui::ComboBox::from_id_salt(
+                                    "mouse-mirror-preview-window-combo",
+                                )
+                                .width(230.0)
+                                .selected_text(win_label)
+                                .show_ui(ui, |ui| {
+                                    for window in &self.open_window_infos {
+                                        let label = Self::truncate_window_title(
+                                            &Self::quick_action_window_display(
+                                                &window.selector,
+                                                &self.open_window_infos,
+                                            ),
+                                            30,
+                                        );
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.mouse_mirror_preview_window,
+                                                window.selector.clone(),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.zoom_preview_cache
+                                                .remove(&MIRROR_PREVIEW_CACHE_ID);
+                                        }
+                                    }
+                                });
+                                if win_combo.response.clicked() {
+                                    self.ensure_open_windows_ready(true);
+                                }
+                                if let Some(ref pv) = preview {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} × {}",
+                                            pv.logical_width, pv.logical_height
+                                        ))
+                                        .size(11.0)
+                                        .weak(),
+                                    );
+                                }
+                            });
 
                             if let Some(active_id) = self.state.quick_mouse_mirror_active_preset_id
                                 && let Some(preset) = self
@@ -17652,271 +17572,557 @@ impl CrosshairApp {
                                     .find(|p| p.id == active_id)
                             {
                                 ui.horizontal(|ui| {
-                                    ui.label(Self::tr_lang(language, "Name:", "Tên:"));
-                                    let name_resp = ui.add_sized(
-                                        [200.0, 22.0],
-                                        egui::TextEdit::singleline(&mut preset.name),
-                                    );
-                                    changed |= name_resp.changed();
-                                    ui.add_space(12.0);
+                                    ui.label(Self::tr_lang(language, "Name", "Tên"));
+                                    changed |= ui
+                                        .add_sized(
+                                            [160.0, 21.0],
+                                            egui::TextEdit::singleline(&mut preset.name),
+                                        )
+                                        .changed();
                                     changed |= ui
                                         .checkbox(
                                             &mut preset.block_drag_entering,
                                             Self::tr_lang(
                                                 language,
-                                                "Stop drag when entering prohibited area",
-                                                "Dừng kéo khi chuột đi vào vùng cấm",
+                                                "Block drag entering",
+                                                "Chặn kéo vào vùng cấm",
                                             ),
                                         )
                                         .changed();
-                                });
-
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button(Self::tr_lang(
-                                            language,
-                                            "+ Pick Area on Screen",
-                                            "+ Chọn vùng trên màn hình",
-                                        ))
-                                        .clicked()
-                                    {
-                                        pick_request = Some((active_id, None));
-                                    }
-                                    if ui
-                                        .button(Self::tr_lang(
-                                            language,
-                                            "+ Add Manual Area",
-                                            "+ Thêm vùng thủ công",
-                                        ))
-                                        .clicked()
-                                    {
-                                        let next_idx = preset.excluded_areas.len() + 1;
-                                        preset.excluded_areas.push(MouseMirrorExcludedArea {
-                                            name: format!("Area {next_idx}"),
-                                            ..Default::default()
-                                        });
-                                        changed = true;
-                                    }
-                                });
-
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(Self::tr_lang(
-                                        language,
-                                        "Clicks or drags inside enabled areas will NOT be mirrored. Percentages (0–100%) are relative to the window client area.",
-                                        "Click hoặc kéo chuột trong các vùng đang bật sẽ KHÔNG được đồng bộ. Tỉ lệ (%) tính theo vùng hiển thị của cửa sổ.",
-                                    ))
-                                    .size(11.0)
-                                    .weak(),
-                                );
-                                ui.add_space(6.0);
-
-                                let mut remove_area_idx = None;
-                                egui::ScrollArea::vertical()
-                                    .max_height((content_size.y - 210.0).max(160.0))
-                                    .show(ui, |ui| {
-                                        if preset.excluded_areas.is_empty() {
-                                            ui.label(
-                                                RichText::new(Self::tr_lang(
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .button(Self::tr_lang(
                                                     language,
-                                                    "No prohibited areas yet. Click '+ Pick Area on Screen' to draw one on your emulator.",
-                                                    "Chưa có vùng cấm nào. Nhấn '+ Chọn vùng trên màn hình' để khoanh vùng trên giả lập.",
+                                                    "+ Add",
+                                                    "+ Thêm",
                                                 ))
-                                                .weak(),
+                                                .clicked()
+                                            {
+                                                let n = preset.excluded_areas.len() + 1;
+                                                preset.excluded_areas.push(MouseMirrorExcludedArea {
+                                                    name: format!("Area {n}"),
+                                                    ..Default::default()
+                                                });
+                                                self.mouse_mirror_selected_area =
+                                                    Some(preset.excluded_areas.len() - 1);
+                                                changed = true;
+                                            }
+                                        },
+                                    );
+                                });
+
+                                ui.add_space(4.0);
+
+                                // Interactive window preview canvas (Window Control style)
+                                let aspect = preview
+                                    .as_ref()
+                                    .filter(|p| p.logical_height > 0)
+                                    .map(|p| p.logical_width as f32 / p.logical_height as f32)
+                                    .unwrap_or_else(|| {
+                                        crate::window_list::window_client_bounds(
+                                            preview_target.as_deref(),
+                                        )
+                                        .filter(|(_, _, _, h)| *h > 0)
+                                        .map(|(_, _, w, h)| w as f32 / h as f32)
+                                        .unwrap_or(16.0 / 9.0)
+                                    });
+                                let avail_w = ui.available_width();
+                                let max_h = 300.0;
+                                let (draw_w, draw_h) = if avail_w / aspect > max_h {
+                                    (max_h * aspect, max_h)
+                                } else {
+                                    (avail_w, avail_w / aspect)
+                                };
+                                let (canvas_rect, canvas_resp) = ui.allocate_exact_size(
+                                    vec2(avail_w, draw_h),
+                                    Sense::click_and_drag(),
+                                );
+                                let draw_rect = egui::Rect::from_center_size(
+                                    canvas_rect.center(),
+                                    vec2(draw_w, draw_h),
+                                )
+                                .shrink(2.0);
+
+                                ui.painter().rect_filled(
+                                    draw_rect,
+                                    4.0,
+                                    Color32::from_rgba_premultiplied(16, 20, 28, 235),
+                                );
+                                if let Some(ref pv) = preview {
+                                    ui.painter().image(
+                                        pv.texture.id(),
+                                        draw_rect,
+                                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                ui.painter().rect_stroke(
+                                    draw_rect,
+                                    4.0,
+                                    Stroke::new(1.2, Color32::from_rgb(92, 118, 148)),
+                                    egui::StrokeKind::Outside,
+                                );
+
+                                // Canvas drag/create/move/resize logic
+                                let drag_mode_id =
+                                    ui.make_persistent_id((active_id, "mirror-area-drag-mode"));
+                                let create_anchor_id =
+                                    ui.make_persistent_id((active_id, "mirror-area-create-anchor"));
+                                let mut drag_mode: AreaDragMode = ui.data_mut(|d| {
+                                    d.get_temp(drag_mode_id).unwrap_or(AreaDragMode::None)
+                                });
+                                let mut create_anchor: Option<egui::Pos2> =
+                                    ui.data_mut(|d| d.get_temp(create_anchor_id));
+
+                                let area_to_screen_rect = |area: &MouseMirrorExcludedArea| -> egui::Rect {
+                                    let (nx, ny, nw, nh) = if area.normalized {
+                                        (area.x, area.y, area.width, area.height)
+                                    } else if let Some(ref pv) = preview
+                                        && pv.logical_width > 0
+                                        && pv.logical_height > 0
+                                    {
+                                        (
+                                            area.x / pv.logical_width as f32,
+                                            area.y / pv.logical_height as f32,
+                                            area.width / pv.logical_width as f32,
+                                            area.height / pv.logical_height as f32,
+                                        )
+                                    } else {
+                                        (0.0, 0.0, 0.1, 0.1)
+                                    };
+                                    egui::Rect::from_min_size(
+                                        pos2(
+                                            draw_rect.left() + nx * draw_rect.width(),
+                                            draw_rect.top() + ny * draw_rect.height(),
+                                        ),
+                                        vec2(
+                                            (nw * draw_rect.width()).max(4.0),
+                                            (nh * draw_rect.height()).max(4.0),
+                                        ),
+                                    )
+                                };
+
+                                if canvas_resp.hovered()
+                                    && ui.input(|i| i.pointer.primary_pressed())
+                                    && let Some(ptr) = ui
+                                        .input(|i| i.pointer.press_origin())
+                                        .or_else(|| canvas_resp.interact_pointer_pos())
+                                    && draw_rect.contains(ptr)
+                                {
+                                    let mut picked = AreaDragMode::None;
+                                    // 1. Check handles of currently selected area first
+                                    if let Some(sel) = self.mouse_mirror_selected_area
+                                        && let Some(area) = preset.excluded_areas.get(sel)
+                                        && area.normalized
+                                    {
+                                        let r = area_to_screen_rect(area);
+                                        let min_d = r.width().min(r.height());
+                                        let cl = if min_d < 32.0 { 6.0 } else { 10.0 };
+                                        let et = if min_d < 32.0 { 4.0 } else { 7.0 };
+                                        if ptr.distance(r.left_top()) < cl {
+                                            picked = AreaDragMode::TopLeft(sel);
+                                        } else if ptr.distance(r.right_top()) < cl {
+                                            picked = AreaDragMode::TopRight(sel);
+                                        } else if ptr.distance(r.left_bottom()) < cl {
+                                            picked = AreaDragMode::BottomLeft(sel);
+                                        } else if ptr.distance(r.right_bottom()) < cl {
+                                            picked = AreaDragMode::BottomRight(sel);
+                                        } else if (ptr.x - r.left()).abs() < et
+                                            && ptr.y >= r.top() - et
+                                            && ptr.y <= r.bottom() + et
+                                        {
+                                            picked = AreaDragMode::Left(sel);
+                                        } else if (ptr.x - r.right()).abs() < et
+                                            && ptr.y >= r.top() - et
+                                            && ptr.y <= r.bottom() + et
+                                        {
+                                            picked = AreaDragMode::Right(sel);
+                                        } else if (ptr.y - r.top()).abs() < et
+                                            && ptr.x >= r.left() - et
+                                            && ptr.x <= r.right() + et
+                                        {
+                                            picked = AreaDragMode::Top(sel);
+                                        } else if (ptr.y - r.bottom()).abs() < et
+                                            && ptr.x >= r.left() - et
+                                            && ptr.x <= r.right() + et
+                                        {
+                                            picked = AreaDragMode::Bottom(sel);
+                                        }
+                                    }
+                                    // 2. Hit-test interior of any area (topmost first)
+                                    if picked == AreaDragMode::None {
+                                        for idx in (0..preset.excluded_areas.len()).rev() {
+                                            let r = area_to_screen_rect(&preset.excluded_areas[idx]);
+                                            if r.contains(ptr) {
+                                                self.mouse_mirror_selected_area = Some(idx);
+                                                picked = AreaDragMode::Move(idx);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    // 3. Otherwise drag on empty space to create a new area
+                                    if picked == AreaDragMode::None {
+                                        picked = AreaDragMode::Create;
+                                        create_anchor = Some(ptr);
+                                        ui.data_mut(|d| d.insert_temp(create_anchor_id, ptr));
+                                    }
+                                    drag_mode = picked;
+                                    ui.data_mut(|d| d.insert_temp(drag_mode_id, drag_mode));
+                                }
+
+                                let primary_down = ui.input(|i| i.pointer.primary_down());
+                                let ptr_delta = ui.input(|i| i.pointer.delta());
+                                if primary_down && drag_mode != AreaDragMode::None {
+                                    let dx = ptr_delta.x / draw_rect.width().max(1.0);
+                                    let dy = ptr_delta.y / draw_rect.height().max(1.0);
+                                    match drag_mode {
+                                        AreaDragMode::Move(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                a.x = (a.x + dx).clamp(0.0, (1.0 - a.width).max(0.0));
+                                                a.y = (a.y + dy).clamp(0.0, (1.0 - a.height).max(0.0));
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::Left(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                let right = a.x + a.width;
+                                                let nx = (a.x + dx).clamp(0.0, right - 0.01);
+                                                a.width = right - nx;
+                                                a.x = nx;
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::Right(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                a.width = (a.width + dx).clamp(0.01, 1.0 - a.x);
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::Top(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                let bottom = a.y + a.height;
+                                                let ny = (a.y + dy).clamp(0.0, bottom - 0.01);
+                                                a.height = bottom - ny;
+                                                a.y = ny;
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::Bottom(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                a.height = (a.height + dy).clamp(0.01, 1.0 - a.y);
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::TopLeft(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                let right = a.x + a.width;
+                                                let bottom = a.y + a.height;
+                                                let nx = (a.x + dx).clamp(0.0, right - 0.01);
+                                                let ny = (a.y + dy).clamp(0.0, bottom - 0.01);
+                                                a.width = right - nx;
+                                                a.height = bottom - ny;
+                                                a.x = nx;
+                                                a.y = ny;
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::TopRight(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                let bottom = a.y + a.height;
+                                                let ny = (a.y + dy).clamp(0.0, bottom - 0.01);
+                                                a.width = (a.width + dx).clamp(0.01, 1.0 - a.x);
+                                                a.height = bottom - ny;
+                                                a.y = ny;
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::BottomLeft(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                let right = a.x + a.width;
+                                                let nx = (a.x + dx).clamp(0.0, right - 0.01);
+                                                a.width = right - nx;
+                                                a.x = nx;
+                                                a.height = (a.height + dy).clamp(0.01, 1.0 - a.y);
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::BottomRight(idx) => {
+                                            if let Some(a) = preset.excluded_areas.get_mut(idx)
+                                                && a.normalized
+                                            {
+                                                a.width = (a.width + dx).clamp(0.01, 1.0 - a.x);
+                                                a.height = (a.height + dy).clamp(0.01, 1.0 - a.y);
+                                                changed = true;
+                                            }
+                                        }
+                                        AreaDragMode::Create | AreaDragMode::None => {}
+                                    }
+                                }
+
+                                if !primary_down && drag_mode != AreaDragMode::None {
+                                    if drag_mode == AreaDragMode::Create
+                                        && let Some(anchor) = create_anchor
+                                        && let Some(cur) = ui.input(|i| i.pointer.latest_pos())
+                                    {
+                                        let n = preset.excluded_areas.len() + 1;
+                                        if let Some(new_area) =
+                                            Self::normalized_area_from_canvas_drag(
+                                                anchor,
+                                                cur,
+                                                draw_rect,
+                                                format!("Area {n}"),
+                                            )
+                                        {
+                                            preset.excluded_areas.push(new_area);
+                                            self.mouse_mirror_selected_area =
+                                                Some(preset.excluded_areas.len() - 1);
+                                            changed = true;
+                                        }
+                                    }
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(drag_mode_id, AreaDragMode::None);
+                                        d.remove::<egui::Pos2>(create_anchor_id);
+                                    });
+                                }
+
+                                // Draw all excluded areas on the preview
+                                for (idx, area) in preset.excluded_areas.iter().enumerate() {
+                                    let r = area_to_screen_rect(area);
+                                    let is_sel = self.mouse_mirror_selected_area == Some(idx);
+                                    let (fill, stroke_col) = if !area.enabled {
+                                        (
+                                            Color32::from_rgba_premultiplied(90, 96, 108, 45),
+                                            Color32::from_rgb(130, 138, 152),
+                                        )
+                                    } else if is_sel {
+                                        (
+                                            Color32::from_rgba_premultiplied(235, 76, 80, 90),
+                                            Color32::from_rgb(255, 220, 90),
+                                        )
+                                    } else {
+                                        (
+                                            Color32::from_rgba_premultiplied(235, 76, 80, 65),
+                                            Color32::from_rgb(235, 76, 80),
+                                        )
+                                    };
+                                    ui.painter().rect_filled(r, 2.0, fill);
+                                    ui.painter().rect_stroke(
+                                        r,
+                                        2.0,
+                                        Stroke::new(if is_sel { 2.0 } else { 1.3 }, stroke_col),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        r.left_top() + vec2(4.0, 2.0),
+                                        egui::Align2::LEFT_TOP,
+                                        &area.name,
+                                        egui::FontId::proportional(10.5),
+                                        Color32::WHITE,
+                                    );
+                                    if is_sel && area.normalized {
+                                        for pt in [
+                                            r.left_top(),
+                                            r.right_top(),
+                                            r.left_bottom(),
+                                            r.right_bottom(),
+                                        ] {
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_center_size(pt, vec2(6.0, 6.0)),
+                                                1.0,
+                                                Color32::from_rgb(255, 220, 90),
                                             );
                                         }
+                                    }
+                                }
+
+                                // Draw live drag creation preview
+                                if primary_down
+                                    && drag_mode == AreaDragMode::Create
+                                    && let Some(anchor) = create_anchor
+                                    && let Some(cur) = ui.input(|i| i.pointer.latest_pos())
+                                {
+                                    let clamped_cur = pos2(
+                                        cur.x.clamp(draw_rect.left(), draw_rect.right()),
+                                        cur.y.clamp(draw_rect.top(), draw_rect.bottom()),
+                                    );
+                                    let clamped_anchor = pos2(
+                                        anchor.x.clamp(draw_rect.left(), draw_rect.right()),
+                                        anchor.y.clamp(draw_rect.top(), draw_rect.bottom()),
+                                    );
+                                    let drag_r = egui::Rect::from_two_pos(clamped_anchor, clamped_cur);
+                                    ui.painter().rect_filled(
+                                        drag_r,
+                                        2.0,
+                                        Color32::from_rgba_premultiplied(235, 76, 80, 75),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        drag_r,
+                                        2.0,
+                                        Stroke::new(1.5, Color32::from_rgb(255, 220, 90)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+
+                                ui.add_space(4.0);
+
+                                // Compact single-line area list
+                                let mut remove_area_idx = None;
+                                egui::ScrollArea::vertical()
+                                    .max_height((content_size.y - draw_h - 155.0).max(90.0))
+                                    .show(ui, |ui| {
                                         for (idx, area) in
                                             preset.excluded_areas.iter_mut().enumerate()
                                         {
-                                            ui.group(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    changed |= ui
-                                                        .checkbox(&mut area.enabled, "")
-                                                        .changed();
-                                                    changed |= ui
-                                                        .add_sized(
-                                                            [130.0, 20.0],
-                                                            egui::TextEdit::singleline(
-                                                                &mut area.name,
-                                                            ),
-                                                        )
-                                                        .changed();
-                                                    let norm_label = if area.normalized {
-                                                        Self::tr_lang(
-                                                            language,
-                                                            "% (Relative)",
-                                                            "% (Tương đối)",
-                                                        )
-                                                    } else {
-                                                        Self::tr_lang(
-                                                            language,
-                                                            "px (Client)",
-                                                            "px (Cửa sổ)",
-                                                        )
-                                                    };
-                                                    if ui.button(norm_label).clicked() {
-                                                        area.normalized = !area.normalized;
-                                                        if area.normalized {
-                                                            area.x = 0.0;
-                                                            area.y = 0.0;
-                                                            area.width = 0.1;
-                                                            area.height = 0.1;
-                                                        } else {
-                                                            area.x = 0.0;
-                                                            area.y = 0.0;
-                                                            area.width = 100.0;
-                                                            area.height = 100.0;
-                                                        }
-                                                        changed = true;
-                                                    }
-                                                    ui.with_layout(
-                                                        egui::Layout::right_to_left(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            if ui.button("x").clicked() {
-                                                                remove_area_idx = Some(idx);
-                                                            }
-                                                            if ui
-                                                                .button(Self::tr_lang(
-                                                                    language,
-                                                                    "Pick",
-                                                                    "Chọn lại",
-                                                                ))
-                                                                .clicked()
-                                                            {
-                                                                pick_request =
-                                                                    Some((active_id, Some(idx)));
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                                ui.horizontal(|ui| {
-                                                    if area.normalized {
-                                                        let mut x_pct = area.x * 100.0;
-                                                        let mut y_pct = area.y * 100.0;
-                                                        let mut w_pct = area.width * 100.0;
-                                                        let mut h_pct = area.height * 100.0;
-                                                        ui.label("X:");
-                                                        if ui
-                                                            .add(
-                                                                egui::DragValue::new(&mut x_pct)
-                                                                    .range(0.0..=100.0)
-                                                                    .speed(0.2)
-                                                                    .suffix("%"),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            area.x = x_pct / 100.0;
-                                                            changed = true;
-                                                        }
-                                                        ui.label("Y:");
-                                                        if ui
-                                                            .add(
-                                                                egui::DragValue::new(&mut y_pct)
-                                                                    .range(0.0..=100.0)
-                                                                    .speed(0.2)
-                                                                    .suffix("%"),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            area.y = y_pct / 100.0;
-                                                            changed = true;
-                                                        }
-                                                        ui.label("W:");
-                                                        if ui
-                                                            .add(
-                                                                egui::DragValue::new(&mut w_pct)
-                                                                    .range(0.1..=100.0)
-                                                                    .speed(0.2)
-                                                                    .suffix("%"),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            area.width = w_pct / 100.0;
-                                                            changed = true;
-                                                        }
-                                                        ui.label("H:");
-                                                        if ui
-                                                            .add(
-                                                                egui::DragValue::new(&mut h_pct)
-                                                                    .range(0.1..=100.0)
-                                                                    .speed(0.2)
-                                                                    .suffix("%"),
-                                                            )
-                                                            .changed()
-                                                        {
-                                                            area.height = h_pct / 100.0;
-                                                            changed = true;
-                                                        }
-                                                    } else {
-                                                        ui.label("X:");
-                                                        changed |= ui
-                                                            .add(
-                                                                egui::DragValue::new(&mut area.x)
-                                                                    .range(0.0..=7680.0)
-                                                                    .speed(1.0)
-                                                                    .suffix("px"),
-                                                            )
-                                                            .changed();
-                                                        ui.label("Y:");
-                                                        changed |= ui
-                                                            .add(
-                                                                egui::DragValue::new(&mut area.y)
-                                                                    .range(0.0..=4320.0)
-                                                                    .speed(1.0)
-                                                                    .suffix("px"),
-                                                            )
-                                                            .changed();
-                                                        ui.label("W:");
-                                                        changed |= ui
-                                                            .add(
-                                                                egui::DragValue::new(
-                                                                    &mut area.width,
-                                                                )
-                                                                .range(1.0..=7680.0)
-                                                                .speed(1.0)
-                                                                .suffix("px"),
-                                                            )
-                                                            .changed();
-                                                        ui.label("H:");
-                                                        changed |= ui
-                                                            .add(
-                                                                egui::DragValue::new(
-                                                                    &mut area.height,
-                                                                )
-                                                                .range(1.0..=4320.0)
-                                                                .speed(1.0)
-                                                                .suffix("px"),
-                                                            )
-                                                            .changed();
-                                                    }
-                                                });
+                                            ui.horizontal(|ui| {
+                                                changed |= ui
+                                                    .checkbox(&mut area.enabled, "")
+                                                    .changed();
+                                                let name_resp = ui.add_sized(
+                                                    [95.0, 20.0],
+                                                    egui::TextEdit::singleline(&mut area.name),
+                                                );
+                                                if name_resp.gained_focus() {
+                                                    self.mouse_mirror_selected_area = Some(idx);
+                                                }
+                                                changed |= name_resp.changed();
+                                                let mut x_pct = area.x * 100.0;
+                                                let mut y_pct = area.y * 100.0;
+                                                let mut w_pct = area.width * 100.0;
+                                                let mut h_pct = area.height * 100.0;
+                                                ui.label("X");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut x_pct)
+                                                            .range(0.0..=100.0)
+                                                            .speed(0.2)
+                                                            .suffix("%"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    area.x = x_pct / 100.0;
+                                                    area.normalized = true;
+                                                    changed = true;
+                                                }
+                                                ui.label("Y");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut y_pct)
+                                                            .range(0.0..=100.0)
+                                                            .speed(0.2)
+                                                            .suffix("%"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    area.y = y_pct / 100.0;
+                                                    area.normalized = true;
+                                                    changed = true;
+                                                }
+                                                ui.label("W");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut w_pct)
+                                                            .range(0.5..=100.0)
+                                                            .speed(0.2)
+                                                            .suffix("%"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    area.width = w_pct / 100.0;
+                                                    area.normalized = true;
+                                                    changed = true;
+                                                }
+                                                ui.label("H");
+                                                if ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut h_pct)
+                                                            .range(0.5..=100.0)
+                                                            .speed(0.2)
+                                                            .suffix("%"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    area.height = h_pct / 100.0;
+                                                    area.normalized = true;
+                                                    changed = true;
+                                                }
+                                                if ui.button("x").clicked() {
+                                                    remove_area_idx = Some(idx);
+                                                }
                                             });
                                         }
                                     });
                                 if let Some(idx) = remove_area_idx {
                                     preset.excluded_areas.remove(idx);
+                                    if self.mouse_mirror_selected_area == Some(idx) {
+                                        self.mouse_mirror_selected_area = None;
+                                    }
                                     changed = true;
                                 }
                             } else {
-                                ui.add_space(16.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new(Self::tr_lang(
-                                            language,
-                                            "Default mode is active: Mouse Mirror works across the entire window with no prohibited areas.",
-                                            "Đang dùng chế độ Mặc định: Đồng bộ chuột hoạt động toàn cửa sổ, không có vùng cấm.",
-                                        ))
-                                        .weak(),
+                                ui.add_space(6.0);
+                                let aspect = preview
+                                    .as_ref()
+                                    .filter(|p| p.logical_height > 0)
+                                    .map(|p| p.logical_width as f32 / p.logical_height as f32)
+                                    .unwrap_or(16.0 / 9.0);
+                                let avail_w = ui.available_width();
+                                let max_h = 300.0;
+                                let (draw_w, draw_h) = if avail_w / aspect > max_h {
+                                    (max_h * aspect, max_h)
+                                } else {
+                                    (avail_w, avail_w / aspect)
+                                };
+                                let (canvas_rect, _) =
+                                    ui.allocate_exact_size(vec2(avail_w, draw_h), Sense::hover());
+                                let draw_rect = egui::Rect::from_center_size(
+                                    canvas_rect.center(),
+                                    vec2(draw_w, draw_h),
+                                )
+                                .shrink(2.0);
+                                ui.painter().rect_filled(
+                                    draw_rect,
+                                    4.0,
+                                    Color32::from_rgba_premultiplied(16, 20, 28, 235),
+                                );
+                                if let Some(ref pv) = preview {
+                                    ui.painter().image(
+                                        pv.texture.id(),
+                                        draw_rect,
+                                        egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 160),
                                     );
-                                    ui.add_space(10.0);
+                                }
+                                ui.painter().rect_stroke(
+                                    draw_rect,
+                                    4.0,
+                                    Stroke::new(1.2, Color32::from_rgb(92, 118, 148)),
+                                    egui::StrokeKind::Outside,
+                                );
+                                ui.add_space(8.0);
+                                ui.vertical_centered(|ui| {
                                     if ui
                                         .button(Self::tr_lang(
                                             language,
-                                            "+ Create Preset to Add Prohibited Areas",
-                                            "+ Tạo Preset để thêm vùng cấm",
+                                            "+ Create Preset",
+                                            "+ Tạo Preset",
                                         ))
                                         .clicked()
                                     {
@@ -17937,9 +18143,6 @@ impl CrosshairApp {
         if changed {
             self.sync_quick_mouse_mirror_config();
             self.persist_deferred(ctx);
-        }
-        if let Some((preset_id, area_index)) = pick_request {
-            self.begin_mouse_mirror_area_select(ctx, preset_id, area_index);
         }
         if close_request {
             self.mouse_mirror_advanced_open = false;
@@ -18544,17 +18747,6 @@ impl eframe::App for CrosshairApp {
                     );
                     ctx.request_repaint();
                 }
-                UiCommand::MouseMirrorAreaSelected {
-                    preset_id,
-                    area_index,
-                    x,
-                    y,
-                    width,
-                    height,
-                } => {
-                    self.apply_picked_mouse_mirror_area(preset_id, area_index, x, y, width, height);
-                    ctx.request_repaint();
-                }
 
                 UiCommand::CrosshairDrawFinished {
                     profile_name,
@@ -19105,7 +19297,7 @@ impl eframe::App for CrosshairApp {
                     let Some(frame) = frame else {
                         continue;
                     };
-                    let filtered_image = if cache_id >= 100_000 {
+                    let filtered_image = if (100_000..200_000).contains(&cache_id) {
                         let preset_id = cache_id - 100_000;
                         if let Some(preset) = self.pin_preset(preset_id) {
                             if preset.binary_filter {
@@ -21150,15 +21342,16 @@ mod tests {
     }
 
     #[test]
-    fn mouse_mirror_screen_rect_converts_to_normalized_area() {
-        let area = CrosshairApp::screen_rect_to_excluded_area(
-            300,
-            200,
-            200,
-            100,
-            Some((100, 100, 1000, 500)),
+    fn mouse_mirror_canvas_drag_converts_to_normalized_area() {
+        use eframe::egui;
+        let draw_rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(500.0, 250.0));
+        let area = CrosshairApp::normalized_area_from_canvas_drag(
+            egui::pos2(200.0, 100.0),
+            egui::pos2(300.0, 150.0),
+            draw_rect,
             "Shop".to_owned(),
-        );
+        )
+        .expect("valid drag area");
         assert!(area.normalized);
         assert!(area.enabled);
         assert_eq!(area.name, "Shop");
@@ -21166,6 +21359,17 @@ mod tests {
         assert!((area.y - 0.2).abs() < 1e-5);
         assert!((area.width - 0.2).abs() < 1e-5);
         assert!((area.height - 0.2).abs() < 1e-5);
+
+        // Tiny accidental click (< 1%) is ignored
+        assert!(
+            CrosshairApp::normalized_area_from_canvas_drag(
+                egui::pos2(200.0, 100.0),
+                egui::pos2(201.0, 101.0),
+                draw_rect,
+                "Tiny".to_owned(),
+            )
+            .is_none()
+        );
     }
 }
 

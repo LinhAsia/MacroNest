@@ -35,7 +35,6 @@ pub enum RegionSelectKind {
     Screenshot,
     Ocr,
     VideoRecord,
-    MouseMirrorExcludedArea,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1886,13 +1885,6 @@ unsafe fn draw_capture_to_dc(
                         "Kéo chuột trên màn hình để chọn vùng tìm kiếm hình ảnh. Nhấn Esc để hủy."
                     } else {
                         "Drag on screen to pick the image search area. Press Esc to cancel."
-                    }
-                }
-                RegionSelectKind::MouseMirrorExcludedArea => {
-                    if is_vn {
-                        "Kéo chuột trên màn hình để chọn vùng cấm đồng bộ. Nhấn Esc để hủy."
-                    } else {
-                        "Drag on screen to select a prohibited area. Press Esc to cancel."
                     }
                 }
             }
