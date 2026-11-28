@@ -26918,6 +26918,23 @@ fn apply_memory_address_offsets(
 
 fn parse_memory_address(text: &str) -> Option<usize> {
     let trimmed = text.trim();
+    let sym_probe = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+    if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(sym_probe) {
+        return Some(sym_addr);
+    }
+    if let Some(op_pos) = trimmed
+        .char_indices()
+        .skip(1)
+        .find(|(_, ch)| matches!(ch, '+' | '-'))
+        .map(|(p, _)| p)
+    {
+        let base_raw = trimmed[..op_pos].trim();
+        let sym_base = base_raw.strip_prefix('@').unwrap_or(base_raw).trim();
+        if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(sym_base) {
+            let rest_compact = trimmed[op_pos..].replace([' ', '_'], "");
+            return apply_memory_address_offsets(sym_addr, &rest_compact, 0);
+        }
+    }
     let compact: std::borrow::Cow<'_, str> =
         if trimmed.as_bytes().iter().any(|&b| b == b' ' || b == b'_') {
             std::borrow::Cow::Owned(trimmed.replace([' ', '_'], ""))
@@ -27049,17 +27066,24 @@ fn extract_memory_address_entries(text: &str) -> Vec<String> {
         }
 
         let start = i;
-        let mut has_bracket = false;
         let mut entry_end = n;
 
         while i < n {
             if chars[i] == '[' {
-                has_bracket = true;
-                while i < n && chars[i] != ']' {
+                let mut depth = 0usize;
+                while i < n {
+                    if chars[i] == '[' {
+                        depth += 1;
+                    } else if chars[i] == ']' {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            break;
+                        }
+                    }
                     i += 1;
                 }
-                if i < n && chars[i] == ']' {
-                    i += 1;
+                while i < n {
                     let mut lookahead = i;
                     while lookahead < n && (chars[lookahead] == ' ' || chars[lookahead] == '\t') {
                         lookahead += 1;
@@ -27079,12 +27103,14 @@ fn extract_memory_address_entries(text: &str) -> Vec<String> {
                         }
                         if math_end > hex_start {
                             i = math_end;
+                            continue;
                         }
                     }
-                    entry_end = i;
                     break;
                 }
-            } else if !has_bracket {
+                entry_end = i;
+                break;
+            } else {
                 if chars[i] == '\n' || chars[i] == '\r' || chars[i] == ',' || chars[i] == ';' {
                     entry_end = i;
                     break;
@@ -27123,8 +27149,91 @@ fn extract_memory_address_entries(text: &str) -> Vec<String> {
     entries
 }
 
+fn resolve_pointer_root_spec(root: &str) -> Option<(Option<(String, usize)>, usize)> {
+    let root = root.trim();
+    if root.is_empty() {
+        return Some((None, 0));
+    }
+    if let Some((module, module_offset_expr)) = root.split_once('+') {
+        let module = module.trim();
+        let sym_clean = module.strip_prefix('@').unwrap_or(module).trim();
+        if (module.contains('.') || module.contains('!'))
+            && !module.starts_with("0x")
+            && !module.starts_with("0X")
+        {
+            let module_offset = parse_hex_offset_expr(module_offset_expr)?;
+            return Some((Some((module.to_owned(), module_offset)), 0));
+        }
+        if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(sym_clean) {
+            let sym_offset = parse_hex_offset_expr(module_offset_expr)?;
+            return Some((Some((sym_clean.to_owned(), sym_offset)), sym_addr));
+        }
+        return Some((None, parse_memory_address(root)?));
+    }
+    if (root.contains('.') || root.contains('!')) && !root.starts_with("0x") && !root.starts_with("0X") {
+        return Some((Some((root.to_owned(), 0)), 0));
+    }
+    let sym_clean = root.strip_prefix('@').unwrap_or(root).trim();
+    if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(sym_clean) {
+        return Some((Some((sym_clean.to_owned(), 0)), sym_addr));
+    }
+    Some((None, parse_memory_address(root)?))
+}
+
+fn parse_ce_bracket_pointer_spec(text: &str) -> Option<PointerSpec> {
+    let mut cur = text.trim();
+    if !cur.starts_with('[') {
+        return None;
+    }
+    let mut offsets_rev: Vec<isize> = Vec::new();
+    while cur.starts_with('[') {
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (idx, ch) in cur.char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        let close = close_idx?;
+        let trailing = cur[close + 1..].trim();
+        let step_offset = if trailing.is_empty() {
+            0isize
+        } else {
+            let compact = trailing.replace([' ', '_'], "");
+            if !compact.starts_with(['+', '-']) {
+                return None;
+            }
+            apply_signed_memory_address_offsets(0, &compact, 0)?
+        };
+        offsets_rev.push(step_offset);
+        cur = cur[1..close].trim();
+    }
+    if offsets_rev.is_empty() || cur.is_empty() {
+        return None;
+    }
+    offsets_rev.reverse();
+    let (module_spec, base) = resolve_pointer_root_spec(cur)?;
+    Some(PointerSpec {
+        base,
+        module: module_spec,
+        offsets: offsets_rev,
+        delta: None,
+    })
+}
+
 fn parse_pointer_spec(text: &str) -> Option<PointerSpec> {
     let text = text.trim();
+    if text.starts_with('[') {
+        if let Some(spec) = parse_ce_bracket_pointer_spec(text) {
+            return Some(spec);
+        }
+    }
     if let Some(offsets_start) = text.rfind('[') {
         let offsets_close = text[offsets_start + 1..].find(']')? + offsets_start + 1;
         let offsets_text = &text[offsets_start + 1..offsets_close];
@@ -27154,21 +27263,7 @@ fn parse_pointer_spec(text: &str) -> Option<PointerSpec> {
         }
 
         let root = text[..offsets_start].trim();
-        let (module_spec, base) = if let Some((module, module_offset_expr)) = root.split_once('+') {
-            let module = module.trim();
-            if (module.contains('.') || module.contains('!')) && !module.starts_with("0x") && !module.starts_with("0X") {
-                let module_offset = parse_hex_offset_expr(module_offset_expr)?;
-                (Some((module.to_owned(), module_offset)), 0)
-            } else {
-                (None, parse_memory_address(root)?)
-            }
-        } else if (root.contains('.') || root.contains('!')) && !root.starts_with("0x") && !root.starts_with("0X") {
-            (Some((root.to_owned(), 0)), 0)
-        } else if root.is_empty() {
-            (None, 0)
-        } else {
-            (None, parse_memory_address(root)?)
-        };
+        let (module_spec, base) = resolve_pointer_root_spec(root)?;
         Some(PointerSpec {
             base,
             module: module_spec,
@@ -27199,6 +27294,10 @@ fn parse_pointer_spec(text: &str) -> Option<PointerSpec> {
 }
 
 fn parse_memory_address_term(text: &str) -> Option<usize> {
+    let clean = text.strip_prefix('@').unwrap_or(text).trim();
+    if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(clean) {
+        return Some(sym_addr);
+    }
     let (digits, radix) = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
@@ -27846,7 +27945,9 @@ fn resolve_memory_address(
         .as_ref()
         .map_or(Ok(pointer.base), |(module, offset)| {
             resolve_module_offset(pid, module, *offset).or_else(|_| {
-                if pointer.base != 0 {
+                if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(module) {
+                    Ok(sym_addr.wrapping_add(*offset))
+                } else if pointer.base != 0 {
                     Ok(pointer.base.wrapping_add(*offset))
                 } else {
                     Err(std::io::Error::new(
@@ -29769,6 +29870,30 @@ neox_engine.dll+87BAB10 [A0, DB0, E60]";
         assert!(navigated);
         assert_eq!(dialog.address, 0x2000);
         assert!(panel.selected_saved.contains(&1));
+    }
+
+    #[test]
+    fn test_parse_ce_bracket_pointer_and_registered_symbol() {
+        crate::auto_assembler::register_symbol("fps_struct_ptr_test", 9999, 0x7FF812340000);
+        assert_eq!(parse_memory_address("fps_struct_ptr_test"), Some(0x7FF812340000));
+        assert_eq!(parse_memory_address("fps_struct_ptr_test+10"), Some(0x7FF812340010));
+
+        let ce_ptr = parse_pointer_spec("[fps_struct_ptr_test]+68").expect("[sym]+68 should parse");
+        assert_eq!(ce_ptr.base, 0x7FF812340000);
+        assert_eq!(ce_ptr.module, Some(("fps_struct_ptr_test".to_string(), 0)));
+        assert_eq!(ce_ptr.offsets, vec![0x68]);
+
+        let nested = parse_pointer_spec("[[neox_engine.dll+1234]+10]+68").expect("nested CE pointer should parse");
+        assert_eq!(nested.module, Some(("neox_engine.dll".to_string(), 0x1234)));
+        assert_eq!(nested.offsets, vec![0x10, 0x68]);
+        assert_eq!(
+            extract_memory_address_entries("[[neox_engine.dll+1234]+10]+68"),
+            vec!["[[neox_engine.dll+1234]+10]+68".to_string()]
+        );
+
+        let macro_ptr = parse_pointer_spec("fps_struct_ptr_test[68]").expect("sym[68] should parse");
+        assert_eq!(macro_ptr.offsets, vec![0x68]);
+        crate::auto_assembler::unregister_symbol("fps_struct_ptr_test");
     }
 
     #[test]
