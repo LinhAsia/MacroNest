@@ -72,7 +72,8 @@ enum AsmStatement {
         reg: u8,
         label: String,
     },
-    RipRelMovss {
+    RipRelSse {
+        prefix: u8,
         is_write: bool,
         xmm: u8,
         label: String,
@@ -105,7 +106,8 @@ enum BlockItem {
         reg: u8,
         label: String,
     },
-    RipRelMovss {
+    RipRelSse {
+        prefix: u8,
         is_write: bool,
         xmm: u8,
         label: String,
@@ -199,9 +201,9 @@ pub fn execute_auto_assembler_script(
                     b.items.push(BlockItem::RipRelMov { is_write, is_64, reg, label });
                 }
             }
-            AsmStatement::RipRelMovss { is_write, xmm, label } => {
+            AsmStatement::RipRelSse { prefix, is_write, xmm, label } => {
                 if let Some(b) = blocks.last_mut() {
-                    b.items.push(BlockItem::RipRelMovss { is_write, xmm, label });
+                    b.items.push(BlockItem::RipRelSse { prefix, is_write, xmm, label });
                 }
             }
             AsmStatement::TargetAddress(target_expr) => {
@@ -237,7 +239,7 @@ pub fn execute_auto_assembler_script(
                                     BlockItem::Rel32Jump { .. } => 5,
                                     BlockItem::CondRel32Jump { .. } => 6,
                                     BlockItem::RipRelMov { is_64, reg, .. } => if *is_64 || *reg >= 8 { 7 } else { 6 },
-                                    BlockItem::RipRelMovss { xmm, .. } => if *xmm >= 8 { 9 } else { 8 },
+                                    BlockItem::RipRelSse { xmm, .. } => if *xmm >= 8 { 9 } else { 8 },
                                 })
                                 .sum()
                         })
@@ -296,7 +298,7 @@ pub fn execute_auto_assembler_script(
                 BlockItem::Rel32Jump { .. } => cur += 5,
                 BlockItem::CondRel32Jump { .. } => cur += 6,
                 BlockItem::RipRelMov { is_64, reg, .. } => cur += if *is_64 || *reg >= 8 { 7 } else { 6 },
-                BlockItem::RipRelMovss { xmm, .. } => cur += if *xmm >= 8 { 9 } else { 8 },
+                BlockItem::RipRelSse { xmm, .. } => cur += if *xmm >= 8 { 9 } else { 8 },
             }
         }
         block_offsets.push(cur);
@@ -367,7 +369,7 @@ pub fn execute_auto_assembler_script(
                     block_bytes.extend_from_slice(&(rel32 as i32).to_le_bytes());
                     current_ip = next_ip;
                 }
-                BlockItem::RipRelMovss { is_write, xmm, label } => {
+                BlockItem::RipRelSse { prefix, is_write, xmm, label } => {
                     let target_addr = resolve_address_expr(pid, label, &symbols)
                         .map_err(|e| format!("Cannot resolve symbol '{label}': {e}"))?;
                     let len = if *xmm >= 8 { 9 } else { 8 };
@@ -378,7 +380,7 @@ pub fn execute_auto_assembler_script(
                             "Symbol '{label}' is out of 32-bit relative range (delta {rel32})"
                         ));
                     }
-                    block_bytes.push(0xF3);
+                    block_bytes.push(*prefix);
                     if *xmm >= 8 {
                         block_bytes.push(0x44);
                     }
@@ -1146,8 +1148,15 @@ fn parse_statement(line: &str) -> Result<Option<AsmStatement>, String> {
         return Ok(Some(AsmStatement::Bytes(bytes)));
     }
 
-    // movss xmm, [label] or movss [label], xmm (RIP-relative addressing in x64)
-    if lower.starts_with("movss ") {
+    // movss/movsd xmm, [label] or [label], xmm (RIP-relative addressing in x64)
+    let sse_prefix = if lower.starts_with("movss ") {
+        Some(0xF3u8)
+    } else if lower.starts_with("movsd ") {
+        Some(0xF2u8)
+    } else {
+        None
+    };
+    if let Some(prefix) = sse_prefix {
         let rest = line[6..].trim();
         if let Some((d, s)) = rest.split_once(',') {
             let (d, s) = (d.trim(), s.trim());
@@ -1157,7 +1166,8 @@ fn parse_statement(line: &str) -> Result<Option<AsmStatement>, String> {
                 if s_clean.starts_with('[') && s_clean.ends_with(']') {
                     let inner = s_clean[1..s_clean.len() - 1].trim();
                     if parse_memory_operand(s_clean).is_none() && !inner.is_empty() {
-                        return Ok(Some(AsmStatement::RipRelMovss {
+                        return Ok(Some(AsmStatement::RipRelSse {
+                            prefix,
                             is_write: false,
                             xmm,
                             label: inner.to_string(),
@@ -1168,7 +1178,8 @@ fn parse_statement(line: &str) -> Result<Option<AsmStatement>, String> {
                 if d_clean.starts_with('[') && d_clean.ends_with(']') {
                     let inner = d_clean[1..d_clean.len() - 1].trim();
                     if parse_memory_operand(d_clean).is_none() && !inner.is_empty() {
-                        return Ok(Some(AsmStatement::RipRelMovss {
+                        return Ok(Some(AsmStatement::RipRelSse {
+                            prefix,
                             is_write: true,
                             xmm,
                             label: inner.to_string(),
@@ -2569,10 +2580,22 @@ movups [rcx+88h],xmm0
         let parsed_movss = parse_statement("movss xmm6, [fov_val]").unwrap().unwrap();
         assert_eq!(
             parsed_movss,
-            AsmStatement::RipRelMovss {
+            AsmStatement::RipRelSse {
+                prefix: 0xF3,
                 is_write: false,
                 xmm: 6,
                 label: "fov_val".to_string(),
+            }
+        );
+
+        let parsed_movsd_write = parse_statement("movsd [progress], xmm0").unwrap().unwrap();
+        assert_eq!(
+            parsed_movsd_write,
+            AsmStatement::RipRelSse {
+                prefix: 0xF2,
+                is_write: true,
+                xmm: 0,
+                label: "progress".to_string(),
             }
         );
 
@@ -2699,6 +2722,17 @@ movss [rbx+84h],xmm6
             .unwrap()
             .expect("movss xmm9,[rsi+3D0h] should assemble");
         assert_eq!(bytes, vec![0xF3, 0x44, 0x0F, 0x10, 0x8E, 0xD0, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn test_movsd_mem_and_double_qword() {
+        let bytes = assemble_x64_instruction("movsd [rbx+14h],xmm0")
+            .unwrap()
+            .expect("movsd [rbx+14h],xmm0 should assemble");
+        assert_eq!(bytes, vec![0xF2, 0x0F, 0x11, 0x43, 0x14]);
+
+        let parsed_dq = parse_statement("dq (double)0.0").unwrap().unwrap();
+        assert_eq!(parsed_dq, AsmStatement::Bytes(0.0f64.to_le_bytes().to_vec()));
     }
 
     #[test]
