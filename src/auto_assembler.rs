@@ -1500,6 +1500,7 @@ fn assemble_x64_instruction(line: &str) -> Result<Option<Vec<u8>>, String> {
         "pop" => assemble_pop(rest),
         "add" => assemble_add(rest),
         "sub" => assemble_sub(rest),
+        "cmp" => assemble_cmp(rest),
         _ => Ok(None),
     }
 }
@@ -1954,6 +1955,10 @@ fn assemble_sub(operands: &str) -> Result<Option<Vec<u8>>, String> {
     assemble_int_arithmetic(5, operands)
 }
 
+fn assemble_cmp(operands: &str) -> Result<Option<Vec<u8>>, String> {
+    assemble_int_arithmetic(7, operands)
+}
+
 fn assemble_int_arithmetic(sub_code: u8, operands: &str) -> Result<Option<Vec<u8>>, String> {
     let (dst, src) = match operands.split_once(',') {
         Some((d, s)) => (d.trim(), s.trim()),
@@ -1978,7 +1983,8 @@ fn assemble_int_arithmetic(sub_code: u8, operands: &str) -> Result<Option<Vec<u8
             let rex = 0x48 | rex_r | rex_b;
             let opcode = match sub_code {
                 0 => 0x01, // add
-                _ => 0x29, // sub
+                5 => 0x29, // sub
+                _ => 0x39, // cmp
             };
             let modrm = 0xC0 | ((src_r64 & 7) << 3) | (r64 & 7);
             return Ok(Some(vec![rex, opcode, modrm]));
@@ -2000,6 +2006,22 @@ fn assemble_int_arithmetic(sub_code: u8, operands: &str) -> Result<Option<Vec<u8
                 b.push(0xC0 | (sub_code << 3) | r_low);
                 b.extend_from_slice(&imm.to_le_bytes());
             }
+            return Ok(Some(b));
+        }
+        if let Some(src_r32) = parse_reg32(src) {
+            let rex_r = if src_r32 >= 8 { 4 } else { 0 };
+            let rex_b = if r32 >= 8 { 1 } else { 0 };
+            let opcode = match sub_code {
+                0 => 0x01, // add
+                5 => 0x29, // sub
+                _ => 0x39, // cmp
+            };
+            let mut b = Vec::new();
+            if (rex_r | rex_b) != 0 {
+                b.push(0x40 | rex_r | rex_b);
+            }
+            b.push(opcode);
+            b.push(0xC0 | ((src_r32 & 7) << 3) | (r32 & 7));
             return Ok(Some(b));
         }
     }
@@ -2733,6 +2755,22 @@ movss [rbx+84h],xmm6
 
         let parsed_dq = parse_statement("dq (double)0.0").unwrap().unwrap();
         assert_eq!(parsed_dq, AsmStatement::Bytes(0.0f64.to_le_bytes().to_vec()));
+    }
+
+    #[test]
+    fn test_cmp_mem_and_reg() {
+        let b1 = assemble_x64_instruction("cmp dword ptr [rsi+0FCh], 42EC0000h")
+            .unwrap()
+            .expect("cmp dword ptr [rsi+0FCh], 42EC0000h should assemble");
+        assert_eq!(b1, vec![0x81, 0xBE, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x00, 0xEC, 0x42]);
+
+        let b2 = assemble_x64_instruction("cmp dword ptr [rsi+0C0h], 3F59999Ah")
+            .unwrap()
+            .expect("cmp dword ptr [rsi+0C0h], 3F59999Ah should assemble");
+        assert_eq!(b2, vec![0x81, 0xBE, 0xC0, 0x00, 0x00, 0x00, 0x9A, 0x99, 0x59, 0x3F]);
+
+        let b3 = assemble_x64_instruction("cmp eax, ecx").unwrap().unwrap();
+        assert_eq!(b3, vec![0x39, 0xC8]);
     }
 
     #[test]
