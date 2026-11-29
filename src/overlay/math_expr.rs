@@ -1978,6 +1978,29 @@ mod tests {
     }
 
     #[test]
+    fn delay_ms_supports_variable_math_and_parentheses() {
+        let _guard = super::super::tests::TEST_MUTEX.lock().unwrap();
+        RUNTIME_VARIABLES.lock().clear();
+        TEXT_VARIABLES.lock().clear();
+
+        smart_set_variable_from_expression("attack_launch", "0.3");
+
+        let mut step = crate::model::MacroStep::default();
+        step.wait_time_unit = "h".to_string();
+        step.delay_expr = "(attack_launch + 1)".to_string();
+        assert_eq!(step.get_delay_ms(), 4_680_000);
+
+        step.delay_expr = "({attack_launch} + 1)".to_string();
+        assert_eq!(step.get_delay_ms(), 4_680_000);
+
+        step.delay_expr = "attack_launch + 1".to_string();
+        assert_eq!(step.get_delay_ms(), 4_680_000);
+
+        RUNTIME_VARIABLES.lock().clear();
+        TEXT_VARIABLES.lock().clear();
+    }
+
+    #[test]
     fn char_at_whitespace_comparison_and_dynamic_variable_names_work() {
         let _guard = super::super::tests::TEST_MUTEX.lock().unwrap();
         RUNTIME_VARIABLES.lock().clear();

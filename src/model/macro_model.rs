@@ -760,33 +760,34 @@ impl MacroStep {
         }
     }
 
-    pub fn get_break_loop_timeout_ms(&self) -> u64 {
-        let text = self.key.trim();
-        if text.is_empty() {
-            return 0;
-        }
-        let interpolated = crate::overlay::interpolate_variables(text);
+    fn eval_duration_with_unit_ms(expr: &str, unit: &str) -> u64 {
+        let interpolated = crate::overlay::interpolate_variables(expr);
         let base_val = crate::overlay::evaluate_math_expression_f64(&interpolated);
-        let multiplier = match self.wait_time_unit.as_str() {
+        let multiplier = match unit {
             "s" => 1000.0,
             "m" => 60000.0,
             "h" => 3600000.0,
             _ => 1.0,
         };
-        (base_val.max(0.0) * multiplier).round() as u64
+        let ms = base_val.max(0.0) * multiplier;
+        if ms.is_finite() {
+            ms.round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        }
+    }
+
+    pub fn get_break_loop_timeout_ms(&self) -> u64 {
+        let text = self.key.trim();
+        if text.is_empty() {
+            return 0;
+        }
+        Self::eval_duration_with_unit_ms(text, self.wait_time_unit.as_str())
     }
 
     pub fn get_delay_ms(&self) -> u64 {
         if !self.delay_expr.trim().is_empty() {
-            let interpolated = crate::overlay::interpolate_variables(&self.delay_expr);
-            let base_val = crate::overlay::evaluate_math_expression(&interpolated);
-            let multiplier = match self.wait_time_unit.as_str() {
-                "s" => 1000,
-                "m" => 60000,
-                "h" => 3600000,
-                _ => 1,
-            };
-            (base_val.max(0) as u64) * multiplier
+            Self::eval_duration_with_unit_ms(&self.delay_expr, self.wait_time_unit.as_str())
         } else {
             self.delay_ms
         }
@@ -1455,5 +1456,23 @@ mod tests {
         step.key = "1".to_string();
         step.wait_time_unit = "m".to_string();
         assert_eq!(step.get_break_loop_timeout_ms(), 60000);
+    }
+
+    #[test]
+    fn test_delay_ms_supports_fractional_values_and_expressions() {
+        let mut step = MacroStep::default();
+        step.delay_expr = "0.3".to_string();
+        step.wait_time_unit = "h".to_string();
+        assert_eq!(step.get_delay_ms(), 1_080_000);
+
+        step.wait_time_unit = "m".to_string();
+        assert_eq!(step.get_delay_ms(), 18_000);
+
+        step.wait_time_unit = "s".to_string();
+        assert_eq!(step.get_delay_ms(), 300);
+
+        step.delay_expr = "(0.3 + 1)".to_string();
+        step.wait_time_unit = "h".to_string();
+        assert_eq!(step.get_delay_ms(), 4_680_000);
     }
 }
