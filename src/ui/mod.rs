@@ -281,6 +281,7 @@ pub(crate) enum MacroShareCodeKind {
     Step,
     Preset,
     Group,
+    Groups,
     Esp,
     Command,
     Crosshair,
@@ -1634,21 +1635,30 @@ impl CrosshairApp {
         &self,
         group: &MacroGroup,
     ) -> crate::macro_code::MacroShareResources {
+        self.collect_macro_share_resources_for_groups(std::slice::from_ref(group))
+    }
+
+    fn collect_macro_share_resources_for_groups(
+        &self,
+        groups: &[MacroGroup],
+    ) -> crate::macro_code::MacroShareResources {
         let mut resources = crate::macro_code::MacroShareResources::default();
         let mut seen = MacroShareCollectSeen::default();
-        for preset in &group.presets {
-            self.collect_macro_share_resources_from_step(
-                &preset.hold_stop_step,
-                &mut resources,
-                &mut seen,
-            );
-            self.collect_macro_share_resources_from_step(
-                &preset.press_stop_step,
-                &mut resources,
-                &mut seen,
-            );
-            for step in &preset.steps {
-                self.collect_macro_share_resources_from_step(step, &mut resources, &mut seen);
+        for group in groups {
+            for preset in &group.presets {
+                self.collect_macro_share_resources_from_step(
+                    &preset.hold_stop_step,
+                    &mut resources,
+                    &mut seen,
+                );
+                self.collect_macro_share_resources_from_step(
+                    &preset.press_stop_step,
+                    &mut resources,
+                    &mut seen,
+                );
+                for step in &preset.steps {
+                    self.collect_macro_share_resources_from_step(step, &mut resources, &mut seen);
+                }
             }
         }
         resources
@@ -2929,6 +2939,42 @@ impl CrosshairApp {
         }
     }
 
+    fn export_selected_macro_groups(&mut self) {
+        let groups: Vec<MacroGroup> = self
+            .state
+            .macro_groups
+            .iter()
+            .filter(|group| self.selected_macro_groups.contains(&group.id))
+            .cloned()
+            .collect();
+        if groups.is_empty() {
+            self.status = "No macro groups selected.".to_owned();
+            return;
+        }
+        if groups.len() == 1 {
+            let group = &groups[0];
+            self.export_macro_group(group.id, group);
+            return;
+        }
+        let resources = self.collect_macro_share_resources_for_groups(&groups);
+        let count = groups.len();
+        let shared = crate::macro_code::SharedMacroGroups { groups, resources };
+        match crate::macro_code::encode_shared_groups(&shared) {
+            Ok(code) => {
+                self.write_macro_share_code(
+                    code,
+                    "Selected macro groups code copied to clipboard.",
+                    MacroShareCodeKind::Groups,
+                    None,
+                    None,
+                    Some(0),
+                );
+                self.status = format!("Exported {count} macro groups to clipboard.");
+            }
+            Err(error) => self.status = format!("Failed to export groups: {error}"),
+        }
+    }
+
     fn import_macro_group_from_clipboard(
         &mut self,
         folder_id: Option<u32>,
@@ -2937,59 +2983,88 @@ impl CrosshairApp {
         let Some(code) = self.read_clipboard_text() else {
             return;
         };
-        match crate::macro_code::decode_shared_group(&code) {
+        match crate::macro_code::decode_shared_groups(&code) {
             Ok(shared) => {
+                if shared.groups.is_empty() {
+                    self.status = "No macro groups found in share code.".to_owned();
+                    return;
+                }
                 let maps = self.import_macro_share_resources(shared.resources);
-                let mut group = shared.group;
-                let source_group_id = group.id;
-                let id = Self::allocate_next_id(
-                    &self.state.macro_groups,
-                    &mut self.state.next_macro_group_id,
-                    |group| group.id,
-                );
-                group.id = id;
-                group.name = self.unique_macro_group_name(&group.name);
-                group.folder_id = folder_id;
-
+                let mut group_id_map = HashMap::new();
                 let mut preset_id_map = HashMap::new();
-                for preset in &mut group.presets {
-                    let old_preset_id = preset.id;
-                    let preset_id = self.allocate_next_macro_preset_id();
-                    preset.id = preset_id;
-                    preset_id_map.insert(old_preset_id, preset_id);
-                }
+                let mut prepared_groups = Vec::with_capacity(shared.groups.len());
 
-                for preset in &mut group.presets {
-                    Self::remap_macro_step_group_refs(
-                        &mut preset.hold_stop_step,
-                        &preset_id_map,
-                        source_group_id,
-                        id,
+                for mut group in shared.groups {
+                    let source_group_id = group.id;
+                    let id = Self::allocate_next_id(
+                        &self.state.macro_groups,
+                        &mut self.state.next_macro_group_id,
+                        |existing| existing.id,
                     );
-                    Self::remap_macro_step_group_refs(
-                        &mut preset.press_stop_step,
-                        &preset_id_map,
-                        source_group_id,
-                        id,
-                    );
-                    for step in &mut preset.steps {
-                        Self::remap_macro_step_group_refs(
-                            step,
-                            &preset_id_map,
-                            source_group_id,
-                            id,
-                        );
+                    group.id = id;
+                    group_id_map.insert(source_group_id, id);
+                    // Ensure uniqueness against already-prepared groups in this batch too.
+                    let mut name = self.unique_macro_group_name(&group.name);
+                    while prepared_groups.iter().any(|g: &MacroGroup| {
+                        Self::trimmed_eq_ignore_ascii_case(&g.name, &name)
+                    }) {
+                        name = self.unique_macro_group_name(&format!("{name} 2"));
                     }
-                    Self::remap_macro_share_resource_refs_in_preset(preset, &maps);
+                    group.name = name;
+                    group.folder_id = folder_id;
+
+                    for preset in &mut group.presets {
+                        let old_preset_id = preset.id;
+                        let preset_id = self.allocate_next_macro_preset_id();
+                        preset.id = preset_id;
+                        preset_id_map.insert(old_preset_id, preset_id);
+                    }
+                    prepared_groups.push(group);
                 }
 
-                Self::insert_after_id_or_push(
-                    &mut self.state.macro_groups,
-                    insert_after_group_id,
-                    group,
-                    |group| group.id,
-                );
-                self.pending_macro_group_scroll_target = Some(id);
+                let mut cursor_after = insert_after_group_id;
+                let mut first_imported_id = None;
+                let imported_count = prepared_groups.len();
+                for mut group in prepared_groups {
+                    let new_group_id = group.id;
+                    if first_imported_id.is_none() {
+                        first_imported_id = Some(new_group_id);
+                    }
+                    for preset in &mut group.presets {
+                        Self::remap_macro_step_group_map_refs(
+                            &mut preset.hold_stop_step,
+                            &preset_id_map,
+                            &group_id_map,
+                            new_group_id,
+                        );
+                        Self::remap_macro_step_group_map_refs(
+                            &mut preset.press_stop_step,
+                            &preset_id_map,
+                            &group_id_map,
+                            new_group_id,
+                        );
+                        for step in &mut preset.steps {
+                            Self::remap_macro_step_group_map_refs(
+                                step,
+                                &preset_id_map,
+                                &group_id_map,
+                                new_group_id,
+                            );
+                        }
+                        Self::remap_macro_share_resource_refs_in_preset(preset, &maps);
+                    }
+
+                    Self::insert_after_id_or_push(
+                        &mut self.state.macro_groups,
+                        cursor_after,
+                        group,
+                        |existing| existing.id,
+                    );
+                    if cursor_after.is_some() {
+                        cursor_after = Some(new_group_id);
+                    }
+                }
+                self.pending_macro_group_scroll_target = first_imported_id;
                 self.persist_after_syncs([
                     Self::sync_profiles,
                     Self::sync_window_presets,
@@ -3006,12 +3081,16 @@ impl CrosshairApp {
                     Self::sync_custom_tables,
                     Self::sync_reconciled_macro_presets,
                 ]);
-                self.status = Self::tr_lang(
-                    self.state.ui_language,
-                    "Group imported successfully.",
-                    "Group imported successfully.",
-                )
-                .to_owned();
+                self.status = if imported_count > 1 {
+                    format!("Imported {imported_count} macro groups successfully.")
+                } else {
+                    Self::tr_lang(
+                        self.state.ui_language,
+                        "Group imported successfully.",
+                        "Group imported successfully.",
+                    )
+                    .to_owned()
+                };
             }
             Err(error) => self.status = format!("Import failed: {error}"),
         }
@@ -12330,6 +12409,8 @@ impl CrosshairApp {
             || payload.starts_with("MN_PRESET:")
         {
             MacroShareCodeKind::Preset
+        } else if payload.starts_with(crate::macro_code::PREFIX_GROUPS_V5) {
+            MacroShareCodeKind::Groups
         } else if payload.starts_with("MN5_GROUP:")
             || payload.starts_with("MN4_GROUP:")
             || payload.starts_with("MN3_GROUP:")
@@ -12978,7 +13059,7 @@ impl CrosshairApp {
                 }
                 Err(e) => self.status = format!("Timer import failed: {e}"),
             },
-            MacroShareCodeKind::Group => {
+            MacroShareCodeKind::Group | MacroShareCodeKind::Groups => {
                 let active_folder = self.resolved_active_macro_folder_view();
                 self.import_macro_group_from_clipboard(active_folder, None);
                 self.state.active_panel = AppPanel::Macros;
@@ -13071,6 +13152,10 @@ impl CrosshairApp {
             MacroShareCodeKind::Group => (
                 Self::tr_lang(lang, "Import Group", "Nhập Nhóm"),
                 Self::tr_lang(lang, "Import Macro group from clipboard", "Nhập nhóm macro từ bộ nhớ tạm").to_string(),
+            ),
+            MacroShareCodeKind::Groups => (
+                Self::tr_lang(lang, "Import All", "Nhập tất cả"),
+                Self::tr_lang(lang, "Import multiple Macro groups from clipboard", "Nhập nhiều nhóm macro từ bộ nhớ tạm").to_string(),
             ),
             MacroShareCodeKind::Preset => (
                 Self::tr_lang(lang, "Import Preset", "Nhập Preset"),
@@ -14906,6 +14991,17 @@ impl CrosshairApp {
         old_group_id: u32,
         new_group_id: u32,
     ) {
+        let mut group_id_map = HashMap::with_capacity(1);
+        group_id_map.insert(old_group_id, new_group_id);
+        Self::remap_macro_step_group_map_refs(step, preset_id_map, &group_id_map, new_group_id);
+    }
+
+    fn remap_macro_step_group_map_refs(
+        step: &mut MacroStep,
+        preset_id_map: &HashMap<u32, u32>,
+        group_id_map: &HashMap<u32, u32>,
+        fallback_group_id: u32,
+    ) {
         if matches!(
             step.action,
             MacroAction::TriggerMacroPreset
@@ -14927,17 +15023,11 @@ impl CrosshairApp {
                     .collect::<Vec<_>>()
                     .join(",");
             }
-        }
-        if matches!(
-            step.action,
-            MacroAction::TriggerMacroPreset
-                | MacroAction::TriggerMacroPresetIfEnabled
-                | MacroAction::StopMacroPreset
-                | MacroAction::EnableMacroPreset
-                | MacroAction::DisableMacroPreset
-        ) && (step.trigger_macro_group_id == Some(old_group_id) || step.trigger_macro_group_id.is_none())
-        {
-            step.trigger_macro_group_id = Some(new_group_id);
+            step.trigger_macro_group_id = Some(
+                step.trigger_macro_group_id
+                    .and_then(|old_gid| group_id_map.get(&old_gid).copied())
+                    .unwrap_or(fallback_group_id),
+            );
         }
     }
 

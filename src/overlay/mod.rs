@@ -443,6 +443,7 @@ mod windows_overlay {
 
     static ESP_PRESET_REVISION: AtomicU64 = AtomicU64::new(0);
     static ESP_SAMPLER_ALIVE: AtomicBool = AtomicBool::new(false);
+    static ESP_RENDERER_ALIVE: AtomicBool = AtomicBool::new(false);
     pub static NEXT_ESP_SCAN_SESSION: AtomicU64 = AtomicU64::new(1);
     pub static LAST_COMPLETED_ESP_SCAN_SESSION: AtomicU64 = AtomicU64::new(0);
     pub static ACTIVE_ESP_SCAN_SESSION: AtomicU64 = AtomicU64::new(0);
@@ -1842,16 +1843,33 @@ mod windows_overlay {
     static GPU_OVERLAY_RENDER_SENDER: Lazy<Mutex<Option<crossbeam_channel::Sender<Vec<EspRenderPreset>>>>> =
         Lazy::new(|| Mutex::new(None));
 
+    const OVERLAY_LAYER_ORDER: [OverlayLayer; 8] = [
+        OverlayLayer::StaticGeometry,
+        OverlayLayer::DynamicGeometry,
+        OverlayLayer::VisionSearchArea,
+        OverlayLayer::ScreenDraw,
+        OverlayLayer::MouseTrail,
+        OverlayLayer::Crosshair,
+        OverlayLayer::Hud,
+        OverlayLayer::ResourceMonitor,
+    ];
+
     fn set_gpu_overlay_layer_shapes(layer: OverlayLayer, shapes: Vec<GeometryRenderShape>) {
-        let mut guard = GPU_OVERLAY_EXTRA_SHAPES.lock();
-        let current = guard.entry(layer).or_default();
-        if *current != shapes {
-            let has_shapes = !shapes.is_empty();
-            *current = shapes;
-            drop(guard);
-            if has_shapes {
-                ensure_esp_worker();
+        let has_shapes = !shapes.is_empty();
+        let changed = {
+            let mut guard = GPU_OVERLAY_EXTRA_SHAPES.lock();
+            let current = guard.entry(layer).or_default();
+            if *current != shapes {
+                *current = shapes;
+                true
+            } else {
+                false
             }
+        };
+        if has_shapes {
+            ensure_esp_worker();
+        }
+        if changed {
             if let Some(tx) = GPU_OVERLAY_RENDER_SENDER.lock().as_ref() {
                 let _ = tx.try_send(Vec::new());
             }
@@ -2920,7 +2938,7 @@ mod windows_overlay {
         macro_mouse_click_delay_ms: u32,
         macro_keyboard_key_press_delay_ms: u32,
         active_pin_preset_id: Option<u32>,
-        vision_capture_mouse_blocked: bool,
+        pub(crate) vision_capture_mouse_blocked: bool,
         vision_capture_is_region_mode: bool,
         vision_capture_anchor: Option<(i32, i32)>,
         vision_capture_completed_region: Option<(i32, i32, i32, i32)>,
@@ -26046,7 +26064,8 @@ mod windows_overlay {
     fn ensure_esp_worker() {
         let current_gen = ESP_WORKER_GENERATION.load(Ordering::Acquire);
         let sampler_alive = ESP_SAMPLER_ALIVE.load(Ordering::Acquire);
-        if current_gen != 0 && sampler_alive {
+        let renderer_alive = ESP_RENDERER_ALIVE.load(Ordering::Acquire);
+        if current_gen != 0 && sampler_alive && renderer_alive {
             return;
         }
         let next = if current_gen == 0 { 1 } else { next_esp_worker_generation(current_gen) };
@@ -26086,14 +26105,22 @@ mod windows_overlay {
         }
         let (render_tx, render_rx) = crossbeam_channel::bounded::<Vec<EspRenderPreset>>(8);
         *GPU_OVERLAY_RENDER_SENDER.lock() = Some(render_tx.clone());
+        ESP_RENDERER_ALIVE.store(true, Ordering::Release);
+        ESP_SAMPLER_ALIVE.store(true, Ordering::Release);
         thread::spawn(move || {
+            struct RendererGuard;
+            impl Drop for RendererGuard {
+                fn drop(&mut self) {
+                    ESP_RENDERER_ALIVE.store(false, Ordering::Release);
+                }
+            }
+            let _renderer_guard = RendererGuard;
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let mut renderer: Option<esp_gpu::EspGpuRenderer> = None;
             let mut visible = false;
             let mut animations = HashMap::<u32, EspShapeAnimation>::new();
             let mut last_frame = Instant::now();
             let mut last_sample_at = Instant::now();
-            let last_had_extra = false;
             let mut last_shapes_empty = false;
             let mut last_painted_shapes: Vec<GeometryRenderShape> = Vec::new();
             let mut paint_cooldown_frames: u32 = 0;
@@ -26143,7 +26170,7 @@ mod windows_overlay {
                             && last_sample_at.elapsed() >= ESP_WORKER_STALL_TIMEOUT
                         {
                             animations.clear();
-                            if visible && !last_had_extra {
+                            if visible && !has_extra {
                                 let hwnd_value = ESP_OVERLAY_HWND.load(Ordering::Acquire);
                                 if hwnd_value != 0 {
                                     unsafe {
@@ -26159,94 +26186,114 @@ mod windows_overlay {
                         break;
                     }
                 }
-                let now = Instant::now();
-                let elapsed_ms = now.duration_since(last_frame).as_secs_f32() * 1000.0;
-                last_frame = now;
-                let mut shapes = Vec::new();
-                let mut animation_changed = false;
-                for animation in animations.values_mut() {
-                    let alpha = if animation.smoothing_ms <= 1 {
-                        1.0
-                    } else {
-                        1.0 - (-3.0 * elapsed_ms / animation.smoothing_ms as f32).exp()
+                let tick_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let now = Instant::now();
+                    let elapsed_ms = now.duration_since(last_frame).as_secs_f32() * 1000.0;
+                    last_frame = now;
+                    let mut shapes = Vec::new();
+                    let mut animation_changed = false;
+                    for animation in animations.values_mut() {
+                        let alpha = if animation.smoothing_ms <= 1 {
+                            1.0
+                        } else {
+                            1.0 - (-3.0 * elapsed_ms / animation.smoothing_ms as f32).exp()
+                        };
+                        let next = interpolate_esp_shapes(
+                            &animation.current,
+                            &animation.target,
+                            alpha.clamp(0.0, 1.0),
+                        );
+                        animation_changed |= next != animation.current;
+                        animation.current = next;
+                        shapes.extend(animation.current.iter().cloned());
+                    }
+
+                    let extra_shapes = {
+                        let guard = GPU_OVERLAY_EXTRA_SHAPES.lock();
+                        let mut combined = Vec::new();
+                        for layer in OVERLAY_LAYER_ORDER {
+                            if let Some(layer_shapes) = guard.get(&layer) {
+                                combined.extend(layer_shapes.iter().cloned());
+                            }
+                        }
+                        combined
                     };
-                    let next = interpolate_esp_shapes(
-                        &animation.current,
-                        &animation.target,
-                        alpha.clamp(0.0, 1.0),
-                    );
-                    animation_changed |= next != animation.current;
-                    animation.current = next;
-                    shapes.extend(animation.current.iter().cloned());
-                }
+                    shapes.extend(extra_shapes);
 
-                let extra_shapes = {
-                    let guard = GPU_OVERLAY_EXTRA_SHAPES.lock();
-                    let mut combined = Vec::new();
-                    for layer_shapes in guard.values() {
-                        combined.extend(layer_shapes.iter().cloned());
+                    let shapes_changed = shapes != last_painted_shapes;
+                    if shapes_changed {
+                        last_painted_shapes = shapes.clone();
+                        paint_cooldown_frames = 2;
                     }
-                    combined
-                };
-                let _has_extra = !extra_shapes.is_empty();
-                shapes.extend(extra_shapes);
 
-                let shapes_changed = shapes != last_painted_shapes;
-                if shapes_changed {
-                    last_painted_shapes = shapes.clone();
-                    paint_cooldown_frames = 2;
-                }
-
-                if !shapes_changed && paint_cooldown_frames == 0 && !animation_changed {
-                    continue;
-                }
-
-                if shapes.is_empty() {
-                    if last_shapes_empty {
-                        continue;
+                    let needs_recovery = !shapes.is_empty() && (!visible || renderer.is_none());
+                    if !shapes_changed && paint_cooldown_frames == 0 && !animation_changed && !needs_recovery {
+                        return;
                     }
-                    last_shapes_empty = true;
-                    paint_cooldown_frames = 0;
-                    let hwnd_value = ESP_OVERLAY_HWND.load(Ordering::Acquire);
-                    if hwnd_value != 0 {
-                        let _hwnd = HWND(hwnd_value as _);
-                        if let Some(gpu) = renderer.as_mut() {
-                            let _ = gpu.paint(&[]);
+
+                    if shapes.is_empty() {
+                        if last_shapes_empty {
+                            return;
                         }
+                        last_shapes_empty = true;
+                        paint_cooldown_frames = 0;
+                        let hwnd_value = ESP_OVERLAY_HWND.load(Ordering::Acquire);
+                        if hwnd_value != 0 {
+                            if let Some(gpu) = renderer.as_mut() {
+                                let _ = gpu.paint(&[]);
+                            }
+                        }
+                        return;
                     }
-                    continue;
-                } else {
+                    let became_non_empty = last_shapes_empty;
                     last_shapes_empty = false;
-                }
 
-                let hwnd_value = ESP_OVERLAY_HWND.load(Ordering::Acquire);
-                if hwnd_value == 0 {
-                    continue;
-                }
-                let hwnd = HWND(hwnd_value as _);
-                if renderer.is_none() {
-                    renderer = esp_gpu::EspGpuRenderer::new(hwnd).ok();
-                }
-                if let Some(gpu) = renderer.as_mut() {
-                    if gpu.paint(&shapes).is_ok() {
-                        if paint_cooldown_frames > 0 {
-                            paint_cooldown_frames -= 1;
-                        }
-                        if !visible {
-                            unsafe {
-                                let _ = ShowWindow(hwnd, SW_SHOWNA);
-                            }
-                            visible = true;
-                        }
-                    } else {
-                        renderer = None;
-                        if visible {
-                            unsafe {
-                                let _ = ShowWindow(hwnd, SW_HIDE);
-                            }
-                            visible = false;
+                    let hwnd_value = ESP_OVERLAY_HWND.load(Ordering::Acquire);
+                    if hwnd_value == 0 {
+                        return;
+                    }
+                    let hwnd = HWND(hwnd_value as _);
+                    if renderer.is_none() {
+                        renderer = esp_gpu::EspGpuRenderer::new(hwnd).ok();
+                        if renderer.is_none() {
+                            thread::sleep(Duration::from_millis(50));
+                            return;
                         }
                     }
+                    if let Some(gpu) = renderer.as_mut() {
+                        if gpu.paint(&shapes).is_ok() {
+                            if paint_cooldown_frames > 0 {
+                                paint_cooldown_frames -= 1;
+                            }
+                            if !visible || became_non_empty {
+                                unsafe {
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        Some(HWND_TOPMOST),
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                                    );
+                                }
+                                visible = true;
+                            }
+                        } else {
+                            renderer = None;
+                            if visible {
+                                unsafe {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
+                                visible = false;
+                            }
+                        }
+                    }
+                }));
+                if tick_result.is_err() {
+                    renderer = None;
+                    visible = false;
+                    thread::sleep(Duration::from_millis(50));
                 }
             }
             unsafe {
@@ -26310,7 +26357,9 @@ mod windows_overlay {
                         ESP_DEBUG_BOX_HITS.lock().clear();
                         crate::audio::update_esp_spatial_audio(Vec::new());
                         had_shapes = false;
-                        let _ = send_latest(Vec::new());
+                        if !send_latest(Vec::new()) {
+                            return None;
+                        }
                         return Some(Duration::from_millis(50));
                     }
 

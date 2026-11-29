@@ -6293,25 +6293,72 @@ impl CrosshairApp {
                 self.persist();
             }
 
-            let show_group_import = self.show_share_buttons
-                || self.macro_share_clipboard_kind == crate::ui::MacroShareCodeKind::Group;
+            let clipboard_is_macro_groups = matches!(
+                self.macro_share_clipboard_kind,
+                crate::ui::MacroShareCodeKind::Group | crate::ui::MacroShareCodeKind::Groups
+            );
+            let show_group_import = self.show_share_buttons || clipboard_is_macro_groups;
             if show_group_import {
-                let import_enabled =
-                    self.macro_share_clipboard_kind == crate::ui::MacroShareCodeKind::Group;
+                let import_enabled = clipboard_is_macro_groups;
+                let import_label = if self.macro_share_clipboard_kind == crate::ui::MacroShareCodeKind::Groups {
+                    Self::tr_lang(language, "Import All", "Import All")
+                } else {
+                    Self::tr_lang(language, "Import", "Import")
+                };
                 let import_button = ui.add_enabled(
                     import_enabled,
-                    Button::new(Self::tr_lang(language, "Import", "Import"))
+                    Button::new(import_label)
                         .min_size(egui::vec2(72.0, 28.0)),
                 );
                 if import_button
                     .on_hover_text(Self::tr_lang(
                         language,
-                        "Import macro group from clipboard",
+                        "Import macro group(s) from clipboard",
                         "Nhập nhóm macro từ bộ nhớ tạm",
                     ))
                     .clicked()
                 {
                     self.import_macro_group_from_clipboard(active_folder_for_controls, None);
+                }
+            }
+            if self.show_share_buttons && self.selected_macro_groups.len() > 1 {
+                let bundle_export_feedback = self.macro_group_export_feedback_target == Some(0)
+                    && Self::is_copy_feedback_active(self.macro_group_export_feedback_until);
+                let export_all_label = if bundle_export_feedback {
+                    Self::tr_lang(language, "Copied", "Copied")
+                } else {
+                    Self::tr_lang(language, "Export All", "Export All")
+                };
+                if ui
+                    .add_sized(
+                        [78.0, 28.0],
+                        Button::new(export_all_label)
+                            .fill(if bundle_export_feedback {
+                                Color32::from_rgba_premultiplied(72, 156, 116, 140)
+                            } else {
+                                ui.visuals().widgets.inactive.bg_fill
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if bundle_export_feedback {
+                                    Color32::from_rgb(126, 224, 182)
+                                } else {
+                                    ui.visuals().widgets.active.bg_stroke.color
+                                },
+                            )),
+                    )
+                    .on_hover_text(format!(
+                        "{} ({})",
+                        Self::tr_lang(
+                            language,
+                            "Export all selected macro groups to clipboard",
+                            "Xuất tất cả nhóm macro đã chọn vào bộ nhớ tạm",
+                        ),
+                        self.selected_macro_groups.len()
+                    ))
+                    .clicked()
+                {
+                    self.export_selected_macro_groups();
                 }
             }
             let clipboard_feedback_active =
@@ -6812,6 +6859,7 @@ impl CrosshairApp {
         let mut add_mouse_path_preset_request: Option<(u32, u32, usize, Option<u32>)> = None;
         let mut add_hold_stop_mouse_path_preset_request: Option<(u32, u32, Option<u32>)> = None;
         let mut hovered_mouse_path_step: Option<u32> = None;
+        let mut macro_hovered_region: Option<(Vec<crate::overlay::VisionRegion>, (u32, usize))> = None;
         let mut cancel_mouse_move_absolute_capture = false;
         let mut cancel_mouse_path_draw_capture = false;
         let capture_target_snapshot = self.capture_target.clone();
@@ -7665,7 +7713,7 @@ impl CrosshairApp {
                             .collect::<Vec<_>>()
                     }
                 };
-                if render_preset_indices.is_empty() {
+                if !search_query.is_empty() && render_preset_indices.is_empty() {
                     if dragged_visible_group_pos.is_some() {
                         group_compact_cursor += 1;
                     }
@@ -7677,7 +7725,7 @@ impl CrosshairApp {
                     let all_groups_for_trigger: Vec<(u32, String, Vec<(u32, String)>)> = self.state.macro_groups
                         .iter()
                         .enumerate()
-                        .filter(|(_, g)| g.folder_id == current_folder_id)
+                        .filter(|(_, g)| g.folder_id == current_folder_id && !g.presets.is_empty())
                         .map(|(idx, _)| {
                             all_groups[idx].clone()
                         })
@@ -7974,13 +8022,17 @@ impl CrosshairApp {
                                         });
                                         live_sync = true;
                                     }
-                                    let show_group_import = self.show_share_buttons
-                                        || self.macro_share_clipboard_kind == crate::ui::MacroShareCodeKind::Group;
+                                    let clipboard_is_macro_groups = matches!(
+                                        self.macro_share_clipboard_kind,
+                                        crate::ui::MacroShareCodeKind::Group
+                                            | crate::ui::MacroShareCodeKind::Groups
+                                    );
+                                    let show_group_import =
+                                        self.show_share_buttons || clipboard_is_macro_groups;
                                     if show_group_import {
                                         if ui
                                             .add_enabled(
-                                                self.macro_share_clipboard_kind
-                                                    == crate::ui::MacroShareCodeKind::Group,
+                                                clipboard_is_macro_groups,
                                                 Button::new(Self::tr_lang(
                                                     language,
                                                     "Import",
@@ -13859,7 +13911,6 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                             let mut step_rects = vec![Rect::ZERO; steps_len];
                             let mut next_compact_preview_index = active_current_compact_index.unwrap_or(0);
                             let mut compact_cursor = 0usize;
-                            let mut hovered_region = None;
                             let mut sync_delay_to_selected: Option<(String, u64, String)> = None;
 
                             // Precompute invariant properties once per frame across all steps in preset (O(N) instead of O(N^2))
@@ -17622,7 +17673,7 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                                  if has_hover_support {
                                      if is_row_hovered {
                                          if !hover_regions.is_empty() {
-                                             hovered_region = Some((hover_regions, (preset.id, step_index)));
+                                             macro_hovered_region = Some((hover_regions, (preset.id, step_index)));
                                          }
                                      }
                                  }
@@ -17699,33 +17750,6 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                                 }
                                 live_sync = true;
                                 macro_presets_persist_requested = true;
-                            }
-                            {
-                                let mut hook_state = crate::overlay::HOOK_STATE.lock();
-                                if let Some((regions, source)) = hovered_region {
-                                    if !regions.is_empty()
-                                        && (hook_state.vision_capture_preview_regions != regions
-                                            || hook_state.vision_preview_source != Some(source))
-                                    {
-                                        hook_state.vision_capture_preview_regions = regions;
-                                        hook_state.vision_preview_source = Some(source);
-                                        drop(hook_state);
-                                        crate::overlay::direct_refresh_search_area_overlay();
-                                    }
-                                } else {
-                                    let matches_this_preset = hook_state
-                                        .vision_preview_source
-                                        .map_or(false, |(pid, _)| pid == preset.id);
-                                    let is_foreign_source = hook_state
-                                        .vision_preview_source
-                                        .map_or(false, |(_, tag)| tag >= 100);
-                                    if matches_this_preset || is_foreign_source {
-                                        hook_state.vision_capture_preview_regions.clear();
-                                        hook_state.vision_preview_source = None;
-                                        drop(hook_state);
-                                        crate::overlay::direct_refresh_search_area_overlay();
-                                    }
-                                }
                             }
                             if step_drag_active {
                                 let compact_steps_len =
@@ -18654,6 +18678,27 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
         if live_sync || macro_presets_persist_requested {
             self.sync_vision_presets();
             self.persist_macro_presets();
+        }
+        {
+            let mut hook_state = crate::overlay::HOOK_STATE.lock();
+            if let Some((regions, source)) = macro_hovered_region {
+                if !regions.is_empty()
+                    && (hook_state.vision_capture_preview_regions != regions
+                        || hook_state.vision_preview_source != Some(source))
+                {
+                    hook_state.vision_capture_preview_regions = regions;
+                    hook_state.vision_preview_source = Some(source);
+                    drop(hook_state);
+                    crate::overlay::direct_refresh_search_area_overlay();
+                }
+            } else if hook_state.vision_preview_source.is_some()
+                && !hook_state.vision_capture_mouse_blocked
+            {
+                hook_state.vision_capture_preview_regions.clear();
+                hook_state.vision_preview_source = None;
+                drop(hook_state);
+                crate::overlay::direct_refresh_search_area_overlay();
+            }
         }
         if clear_draw_geometry_step_preview {
             self.clear_geometry_spec_preview();

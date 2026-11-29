@@ -27,6 +27,7 @@ const PREFIX_STEP_V4: &str = "MN4_STEP:";
 const PREFIX_STEP_V5: &str = "MN5_STEP:";
 const PREFIX_PRESET_V5: &str = "MN5_PRESET:";
 const PREFIX_GROUP_V5: &str = "MN5_GROUP:";
+pub const PREFIX_GROUPS_V5: &str = "MN5_GROUPS:";
 
 pub const PREFIX_ESP: &str = "MN_ESP:";
 pub const PREFIX_CMD: &str = "MN_CMD:";
@@ -336,6 +337,27 @@ pub struct SharedMacroPreset {
 #[serde(default)]
 pub struct SharedMacroGroup {
     pub group: MacroGroup,
+    #[serde(default, skip_serializing_if = "MacroShareResources::is_empty")]
+    pub resources: MacroShareResources,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(default)]
+struct SparseSharedMacroGroups {
+    #[serde(rename = "gs", default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<SparseSharedMacroGroup>,
+    #[serde(
+        rename = "r",
+        default,
+        skip_serializing_if = "MacroShareResources::is_empty"
+    )]
+    resources: MacroShareResources,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SharedMacroGroups {
+    pub groups: Vec<MacroGroup>,
     #[serde(default, skip_serializing_if = "MacroShareResources::is_empty")]
     pub resources: MacroShareResources,
 }
@@ -663,49 +685,57 @@ pub fn decode_shared_preset(code: &str) -> Result<SharedMacroPreset> {
     })
 }
 
-pub fn encode_shared_group(shared: &SharedMacroGroup) -> Result<String> {
-    let mut group = object_fields(&shared.group, "group")?;
+fn compact_group_data(
+    group: &MacroGroup,
+    resources: MacroShareResources,
+) -> Result<SparseSharedMacroGroup> {
+    let mut group_fields = object_fields(group, "group")?;
     let mut defaults = object_fields(MacroGroup::default(), "group defaults")?;
-    group.remove("presets");
+    group_fields.remove("presets");
     defaults.remove("presets");
-    encode_v2(
-        &SparseSharedMacroGroup {
-            group: compact_fields(group, &defaults),
-            presets: shared
-                .group
+    Ok(SparseSharedMacroGroup {
+        group: compact_fields(group_fields, &defaults),
+        presets: group
+            .presets
+            .iter()
+            .map(compact_preset)
+            .collect::<Result<_>>()?,
+        resources,
+    })
+}
+
+fn expand_group_data(compact: SparseSharedMacroGroup) -> Result<(MacroGroup, MacroShareResources)> {
+    let mut group = object_fields(MacroGroup::default(), "group defaults")?;
+    group.remove("presets");
+    let mut group = expand_fields(compact.group, group);
+    group.insert(
+        "presets".to_owned(),
+        serde_json::to_value(
+            compact
                 .presets
-                .iter()
-                .map(compact_preset)
-                .collect::<Result<_>>()?,
-            resources: shared.resources.clone(),
-        },
-        PREFIX_GROUP_V5,
-        "group",
-    )
+                .into_iter()
+                .map(expand_preset)
+                .collect::<Result<Vec<_>>>()?,
+        )?,
+    );
+    Ok((
+        serde_json::from_value(serde_json::Value::Object(group))
+            .context("The group code contents are invalid")?,
+        compact.resources,
+    ))
+}
+
+pub fn encode_shared_group(shared: &SharedMacroGroup) -> Result<String> {
+    let compact = compact_group_data(&shared.group, shared.resources.clone())?;
+    encode_v2(&compact, PREFIX_GROUP_V5, "group")
 }
 
 pub fn decode_shared_group(code: &str) -> Result<SharedMacroGroup> {
     let payload = code.trim();
     if let Some(encoded) = payload.strip_prefix(PREFIX_GROUP_V5) {
         let compact: SparseSharedMacroGroup = decode_v2(encoded, "group")?;
-        let mut group = object_fields(MacroGroup::default(), "group defaults")?;
-        group.remove("presets");
-        let mut group = expand_fields(compact.group, group);
-        group.insert(
-            "presets".to_owned(),
-            serde_json::to_value(
-                compact
-                    .presets
-                    .into_iter()
-                    .map(expand_preset)
-                    .collect::<Result<Vec<_>>>()?,
-            )?,
-        );
-        return Ok(SharedMacroGroup {
-            group: serde_json::from_value(serde_json::Value::Object(group))
-                .context("The group code contents are invalid")?,
-            resources: compact.resources,
-        });
+        let (group, resources) = expand_group_data(compact)?;
+        return Ok(SharedMacroGroup { group, resources });
     }
     if payload.starts_with(PREFIX_GROUP_V3) {
         return decode_any(code, PREFIX_GROUP_V3, PREFIX_GROUP_V3, "group");
@@ -713,6 +743,42 @@ pub fn decode_shared_group(code: &str) -> Result<SharedMacroGroup> {
     decode_group(code).map(|group| SharedMacroGroup {
         group,
         resources: MacroShareResources::default(),
+    })
+}
+
+pub fn encode_shared_groups(shared: &SharedMacroGroups) -> Result<String> {
+    let groups = shared
+        .groups
+        .iter()
+        .map(|group| compact_group_data(group, MacroShareResources::default()))
+        .collect::<Result<Vec<_>>>()?;
+    encode_v2(
+        &SparseSharedMacroGroups {
+            groups,
+            resources: shared.resources.clone(),
+        },
+        PREFIX_GROUPS_V5,
+        "groups",
+    )
+}
+
+pub fn decode_shared_groups(code: &str) -> Result<SharedMacroGroups> {
+    let payload = code.trim();
+    if let Some(encoded) = payload.strip_prefix(PREFIX_GROUPS_V5) {
+        let compact: SparseSharedMacroGroups = decode_v2(encoded, "groups")?;
+        let groups = compact
+            .groups
+            .into_iter()
+            .map(|entry| Ok(expand_group_data(entry)?.0))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok(SharedMacroGroups {
+            groups,
+            resources: compact.resources,
+        });
+    }
+    decode_shared_group(code).map(|single| SharedMacroGroups {
+        groups: vec![single.group],
+        resources: single.resources,
     })
 }
 
@@ -1289,5 +1355,30 @@ mod tests {
         assert_eq!(restored.name, "Nha tho do");
         assert_eq!(restored.rows.len(), 1);
         assert_eq!(restored.rows[0].values, vec!["100.0", "200.0", "300.0"]);
+    }
+
+    #[test]
+    fn shared_macro_groups_bundle_round_trip() {
+        let g1 = MacroGroup {
+            id: 1,
+            name: "Group One".to_string(),
+            presets: vec![MacroPreset::new(11)],
+            ..MacroGroup::default()
+        };
+        let g2 = MacroGroup {
+            id: 2,
+            name: "Group Two".to_string(),
+            presets: vec![MacroPreset::new(22)],
+            ..MacroGroup::default()
+        };
+        let shared = SharedMacroGroups {
+            groups: vec![g1.clone(), g2.clone()],
+            resources: MacroShareResources::default(),
+        };
+
+        let encoded = encode_shared_groups(&shared).expect("encode multi-group bundle");
+        assert!(encoded.starts_with(PREFIX_GROUPS_V5));
+        let decoded = decode_shared_groups(&encoded).expect("decode multi-group bundle");
+        assert_eq!(decoded.groups, vec![g1, g2]);
     }
 }
