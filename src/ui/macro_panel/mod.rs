@@ -1633,12 +1633,8 @@ impl CrosshairApp {
         language: UiLanguage,
         show_move_toggle: bool,
         show_detection_tuning: bool,
-        is_manual: bool,
         live_sync: &mut bool,
     ) {
-        if is_manual {
-            return;
-        }
         let show_move_fields = if show_move_toggle {
             ui.add_space(4.0);
             let resp = ui.checkbox(
@@ -1850,6 +1846,32 @@ impl CrosshairApp {
         ui.button(job)
     }
 
+    fn manual_vision_color_pick_mode(
+        v_preset: &crate::model::VisionPreset,
+    ) -> crate::ui::VisionCaptureMode {
+        if v_preset.search_region_is_single_pixel && !v_preset.is_pixel_counter {
+            crate::ui::VisionCaptureMode::SinglePixel
+        } else {
+            crate::ui::VisionCaptureMode::ColorSample
+        }
+    }
+
+    fn remove_vision_target_color_at(
+        v_preset: &mut crate::model::VisionPreset,
+        index: usize,
+    ) -> bool {
+        if v_preset.target_colors.is_empty() && v_preset.target_color.is_some() && index == 0 {
+            v_preset.target_color = None;
+            return true;
+        }
+        if index < v_preset.target_colors.len() {
+            v_preset.target_colors.remove(index);
+            v_preset.target_color = v_preset.target_colors.first().copied();
+            return true;
+        }
+        false
+    }
+
     fn render_vision_step_manual_controls(
         ui: &mut egui::Ui,
         language: UiLanguage,
@@ -1858,141 +1880,173 @@ impl CrosshairApp {
         pending_vision_capture: &mut Option<(u32, crate::ui::VisionCaptureMode)>,
         live_sync: &mut bool,
     ) {
-        ui.indent("vision_manual_panel_indent", |ui| {
-            ui.add_space(4.0);
+        ui.add_space(4.0);
 
-            egui::Grid::new((v_preset.id, "step-manual-vision-grid"))
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    // Row 1: Mode Selection & Capture/Sample Button
-                    ui.label(Self::tr_lang(language, "Mode:", "Chế độ:"));
-                    ui.horizontal(|ui| {
-                        let mut mode = if v_preset.is_pixel_counter {
-                            2
-                        } else if v_preset.use_color_matching {
-                            1
+        egui::Grid::new((v_preset.id, "step-manual-vision-grid"))
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                // Row 1: Mode Selection & Capture/Sample Button
+                ui.label(Self::tr_lang(language, "Mode:", "Chế độ:"));
+                ui.horizontal(|ui| {
+                    let mut mode = if v_preset.is_pixel_counter {
+                        2
+                    } else if v_preset.use_color_matching {
+                        1
+                    } else {
+                        0
+                    };
+
+                    let mode_combo = egui::ComboBox::from_id_salt((v_preset.id, "step-manual-vision-mode"))
+                        .width(115.0)
+                        .selected_text(match mode {
+                            0 => Self::tr_lang(language, "Image Detect", "Phát hiện ảnh"),
+                            1 => Self::tr_lang(language, "Color Detect", "Phát hiện màu"),
+                            _ => Self::tr_lang(language, "Pixel Counter", "Đếm pixel"),
+                        });
+
+                    mode_combo.show_ui(ui, |ui| {
+                        if ui.selectable_value(&mut mode, 0, Self::tr_lang(language, "Image Detect", "Phát hiện ảnh")).clicked() {
+                            v_preset.use_color_matching = false;
+                            v_preset.is_pixel_counter = false;
+                            v_preset.search_region_is_single_pixel = false;
+                            *live_sync = true;
+                        }
+                        if ui.selectable_value(&mut mode, 1, Self::tr_lang(language, "Color Detect", "Phát hiện màu")).clicked() {
+                            v_preset.use_color_matching = true;
+                            v_preset.is_pixel_counter = false;
+                            *live_sync = true;
+                        }
+                        if ui.selectable_value(&mut mode, 2, Self::tr_lang(language, "Pixel Counter", "Đếm pixel")).clicked() {
+                            v_preset.use_color_matching = true;
+                            v_preset.is_pixel_counter = true;
+                            if v_preset.search_region_is_single_pixel {
+                                v_preset.search_region_is_single_pixel = false;
+                                Self::clear_vision_preset_search_region(v_preset);
+                            }
+                            *live_sync = true;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    if !v_preset.use_color_matching && !v_preset.is_pixel_counter {
+                        let pick_lbl = Self::tr_lang(language, "Pick Template", "Chụp mẫu ảnh");
+                        if ui.button(pick_lbl)
+                            .on_hover_text(Self::tr_lang(language, "Pick image template from screen", "Chụp ảnh mẫu từ màn hình"))
+                            .clicked()
+                        {
+                            *pending_vision_capture = Some((v_preset.id, crate::ui::VisionCaptureMode::Template));
+                        }
+                    } else {
+                        if !v_preset.is_pixel_counter {
+                            let mut is_single = v_preset.search_region_is_single_pixel;
+                            if ui.checkbox(&mut is_single, Self::tr_lang(language, "1px (Single)", "1px")).changed() {
+                                v_preset.search_region_is_single_pixel = is_single;
+                                if is_single {
+                                    Self::set_vision_preset_single_pixel_region(v_preset, None, None);
+                                } else {
+                                    Self::clear_vision_preset_search_region(v_preset);
+                                }
+                                *live_sync = true;
+                            }
+                        }
+
+                        if matches!(
+                            Self::manual_vision_color_pick_mode(v_preset),
+                            crate::ui::VisionCaptureMode::SinglePixel
+                        ) {
+                            if ui.button(Self::tr_lang(language, "Pick Pixel", "Chọn pixel"))
+                                .on_hover_text(Self::tr_lang(language, "Pick single pixel coordinate from screen", "Chọn 1 điểm ảnh trên màn hình"))
+                                .clicked()
+                            {
+                                *pending_vision_capture = Some((v_preset.id, Self::manual_vision_color_pick_mode(v_preset)));
+                            }
+                            if let (Some(px), Some(py)) = (v_preset.search_region_screen_x, v_preset.search_region_screen_y) {
+                                ui.weak(format!("({px}, {py})"));
+                            }
                         } else {
-                            0
-                        };
+                            let has_colors = !Self::image_search_target_colors(v_preset).is_empty();
+                            let pick_lbl = if has_colors {
+                                Self::tr_lang(language, "+ Pick Color", "+ Thêm màu")
+                            } else {
+                                Self::tr_lang(language, "Pick Color", "Chọn màu")
+                            };
+                            if ui.button(pick_lbl)
+                                .on_hover_text(Self::tr_lang(language, "Pick color from screen (click again to add more colors)", "Chọn màu trên màn hình (bấm lại để thêm nhiều màu)"))
+                                .clicked()
+                            {
+                                *pending_vision_capture = Some((v_preset.id, Self::manual_vision_color_pick_mode(v_preset)));
+                            }
+                        }
+                    }
+                });
+                ui.end_row();
 
-                        let mode_combo = egui::ComboBox::from_id_salt((v_preset.id, "step-manual-vision-mode"))
-                            .width(130.0)
-                            .selected_text(match mode {
-                                0 => Self::tr_lang(language, "Image Detect", "Phát hiện ảnh"),
-                                1 => Self::tr_lang(language, "Color Detect", "Phát hiện màu"),
-                                _ => Self::tr_lang(language, "Pixel Counter", "Đếm pixel"),
-                            });
-
-                        mode_combo.show_ui(ui, |ui| {
-                            if ui.selectable_value(&mut mode, 0, Self::tr_lang(language, "Image Detect", "Phát hiện ảnh")).clicked() {
-                                v_preset.use_color_matching = false;
-                                v_preset.is_pixel_counter = false;
+                // Row 1b: Target Colors Swatches (when in multi-color mode)
+                let is_single_pixel = v_preset.search_region_is_single_pixel && !v_preset.is_pixel_counter;
+                if (v_preset.use_color_matching || v_preset.is_pixel_counter) && !is_single_pixel {
+                    let colors = Self::image_search_target_colors(v_preset);
+                    if !colors.is_empty() {
+                        ui.label(Self::tr_lang(language, "Colors:", "Màu đã chọn:"));
+                        ui.horizontal_wrapped(|ui| {
+                            let mut remove_color_index = None;
+                            for (index, color) in colors.iter().copied().enumerate() {
+                                if Self::image_search_color_tile(ui, color)
+                                    .on_hover_text(format!(
+                                        "#{:02X}{:02X}{:02X} — {}",
+                                        color.r,
+                                        color.g,
+                                        color.b,
+                                        Self::tr_lang(language, "Click to remove", "Bấm để xóa")
+                                    ))
+                                    .clicked()
+                                {
+                                    remove_color_index = Some(index);
+                                }
+                            }
+                            if let Some(index) = remove_color_index
+                                && Self::remove_vision_target_color_at(v_preset, index)
+                            {
                                 *live_sync = true;
                             }
-                            if ui.selectable_value(&mut mode, 1, Self::tr_lang(language, "Color Detect", "Phát hiện màu")).clicked() {
-                                v_preset.use_color_matching = true;
-                                v_preset.is_pixel_counter = false;
-                                *live_sync = true;
-                            }
-                            if ui.selectable_value(&mut mode, 2, Self::tr_lang(language, "Pixel Counter", "Đếm pixel")).clicked() {
-                                v_preset.use_color_matching = false;
-                                v_preset.is_pixel_counter = true;
+                            if colors.len() > 1 && ui.small_button(Self::tr_lang(language, "Clear", "Xóa hết")).clicked() {
+                                v_preset.target_colors.clear();
+                                v_preset.target_color = None;
                                 *live_sync = true;
                             }
                         });
+                        ui.end_row();
+                    }
+                }
 
-                        ui.add_space(6.0);
-
-                        if !v_preset.use_color_matching && !v_preset.is_pixel_counter {
-                            let pick_lbl = Self::tr_lang(language, "Pick Template", "Chụp mẫu ảnh");
-                            if Self::render_icon_text_button(ui, 0xe3b4, pick_lbl)
-                                .on_hover_text(Self::tr_lang(language, "Pick image template from screen", "Chụp ảnh mẫu từ màn hình"))
-                                .clicked()
-                            {
-                                *pending_vision_capture = Some((v_preset.id, crate::ui::VisionCaptureMode::Template));
-                            }
-                        } else {
-                            if !v_preset.is_pixel_counter {
-                                let mut is_single = v_preset.search_region_is_single_pixel;
-                                if ui.checkbox(&mut is_single, Self::tr_lang(language, "1px (Single)", "1px (Điểm ảnh)")).changed() {
-                                    v_preset.search_region_is_single_pixel = is_single;
-                                    if is_single {
-                                        Self::set_vision_preset_single_pixel_region(v_preset, None, None);
-                                    } else {
-                                        Self::clear_vision_preset_search_region(v_preset);
-                                    }
-                                    *live_sync = true;
-                                }
-                            }
-
-                            let (pick_lbl, pick_tooltip) = if v_preset.search_region_is_single_pixel || v_preset.is_pixel_counter {
-                                (
-                                    Self::tr_lang(language, "Pick Pixel", "Chọn pixel"),
-                                    Self::tr_lang(language, "Pick pixel from screen", "Chọn pixel trên màn hình"),
-                                )
-                            } else {
-                                (
-                                    Self::tr_lang(language, "Pick Color", "Chọn màu"),
-                                    Self::tr_lang(language, "Pick color from screen", "Chọn màu trên màn hình"),
-                                )
-                            };
-
-                            if Self::render_icon_text_button(ui, 0xe3b4, pick_lbl)
-                                .on_hover_text(pick_tooltip)
-                                .clicked()
-                            {
-                                let mode = if v_preset.search_region_is_single_pixel || v_preset.is_pixel_counter {
-                                    crate::ui::VisionCaptureMode::SinglePixel
-                                } else {
-                                    crate::ui::VisionCaptureMode::ColorSample
-                                };
-                                *pending_vision_capture = Some((v_preset.id, mode));
-                            }
-
-                            let color = v_preset.target_color.map(|c| egui::Color32::from_rgb(c.r, c.g, c.b)).unwrap_or(egui::Color32::GRAY);
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 2.0, color);
-                            ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0, egui::Color32::GRAY), egui::StrokeKind::Outside);
-                        }
-                    });
-                    ui.end_row();
-
-                    // Row 2: Search Region Controls
+                // Row 2: Search Region Controls (not used for 1px single pixel mode)
+                if !is_single_pixel {
                     ui.label(Self::tr_lang(language, "Region:", "Vùng tìm:"));
                     ui.horizontal(|ui| {
                         let has_area = v_preset.search_region_screen_x.is_some() && !v_preset.search_region_is_single_pixel;
-
-                        let (pick_area_lbl, pick_area_tooltip) = if has_area {
-                            (
-                                Self::tr_lang(language, "Re-pick Region", "Chọn lại vùng"),
-                                Self::tr_lang(language, "Re-pick search region", "Chọn lại vùng tìm kiếm"),
-                            )
+                        let pick_area_lbl = if has_area {
+                            Self::tr_lang(language, "Re-pick", "Chọn lại")
                         } else {
-                            (
-                                Self::tr_lang(language, "Pick Region", "Chọn vùng"),
-                                Self::tr_lang(language, "Pick search region", "Chọn vùng tìm kiếm"),
-                            )
+                            Self::tr_lang(language, "Pick Region", "Chọn vùng")
                         };
 
-                        if Self::render_icon_text_button(ui, 0xe85d, pick_area_lbl)
-                            .on_hover_text(pick_area_tooltip)
+                        if ui.button(pick_area_lbl)
+                            .on_hover_text(Self::tr_lang(language, "Pick search region on screen", "Chọn vùng tìm kiếm trên màn hình"))
                             .clicked()
                         {
                             *pending_vision_capture = Some((v_preset.id, crate::ui::VisionCaptureMode::SearchRegion));
                         }
 
                         if has_area {
-                            let adj_lbl = Self::tr_lang(language, "Adjust Region", "Sửa vùng");
-                            if Self::render_icon_text_button(ui, 0xe3c9, adj_lbl)
+                            if ui.button(Self::tr_lang(language, "Adjust", "Sửa vùng"))
                                 .on_hover_text(Self::tr_lang(language, "Adjust search region", "Điều chỉnh vùng tìm kiếm"))
                                 .clicked()
                             {
                                 *pending_vision_capture = Some((v_preset.id, crate::ui::VisionCaptureMode::RegionAdjust));
                             }
 
-                            let clr_lbl = Self::tr_lang(language, "Clear Region", "Xóa vùng");
-                            if Self::render_icon_text_button(ui, 0xe14c, clr_lbl)
+                            if ui.button(Self::tr_lang(language, "Clear", "Xóa vùng"))
                                 .on_hover_text(Self::tr_lang(language, "Clear search region", "Xóa vùng tìm kiếm"))
                                 .clicked()
                             {
@@ -2002,105 +2056,148 @@ impl CrosshairApp {
                         }
                     });
                     ui.end_row();
+                }
 
-                    // Row 3: Color Tolerance & Save Preset
-                    ui.label(Self::tr_lang(language, "Tolerance:", "Độ lệch màu:"));
-                    ui.horizontal(|ui| {
+                // Row 3: Color Tolerance & Save Preset
+                if v_preset.use_color_matching || v_preset.is_pixel_counter {
+                    ui.label(Self::tr_lang(language, "Tolerance:", "Độ lệch:"));
+                } else {
+                    ui.label(Self::tr_lang(language, "Preset:", "Preset:"));
+                }
+                ui.horizontal(|ui| {
+                    if v_preset.use_color_matching || v_preset.is_pixel_counter {
                         let resp = ui.add(egui::DragValue::new(&mut v_preset.color_tolerance).range(0..=100));
                         if resp.changed() {
                             step.vision_color_tolerance = v_preset.color_tolerance;
                             *live_sync = true;
                         }
+                        ui.add_space(6.0);
+                    }
 
-                        ui.add_space(12.0);
-
-                        let save_lbl = Self::tr_lang(language, "Save as Preset", "Lưu thành Preset");
-                        if Self::render_icon_text_button(ui, 0xe161, save_lbl)
-                            .on_hover_text(Self::tr_lang(language, "Save as Vision Preset", "Lưu thành Vision Preset"))
-                            .clicked()
-                        {
-                            v_preset.name = format!("Vision Preset #{}", v_preset.id);
-                            *live_sync = true;
-                        }
-                    });
-                    ui.end_row();
-
-                    // Row 4: Move Mouse Controls (if applicable)
-                    if step.action == MacroAction::StartVisionSearch {
-                        ui.label(Self::tr_lang(language, "Move Mouse:", "Di chuột:"));
-                        ui.horizontal(|ui| {
-                            let is_pixel = v_preset.is_pixel_counter;
-                            let is_single_pixel = v_preset.use_color_matching && v_preset.search_region_is_single_pixel && !v_preset.is_pixel_counter;
-                            let supports_move_mouse = !is_pixel && !is_single_pixel;
-                            let show_detection_tuning = v_preset.use_color_matching || v_preset.is_pixel_counter;
-
-                            Self::render_start_vision_move_mouse_controls(
-                                ui,
-                                step,
-                                language,
-                                supports_move_mouse,
-                                show_detection_tuning,
-                                false,
-                                live_sync,
-                            );
-                        });
-                        ui.end_row();
+                    if ui.button(Self::tr_lang(language, "Save as Preset", "Lưu Preset"))
+                        .on_hover_text(Self::tr_lang(language, "Save as Vision Preset", "Lưu thành Vision Preset"))
+                        .clicked()
+                    {
+                        v_preset.name = format!("Vision Preset #{}", v_preset.id);
+                        *live_sync = true;
                     }
                 });
+                ui.end_row();
 
-            ui.add_space(4.0);
-        });
+                // Row 4: Move Mouse Controls for StartVisionSearch manual mode
+                if step.action == MacroAction::StartVisionSearch {
+                    ui.label(Self::tr_lang(language, "Move Mouse:", "Di chuột:"));
+                    ui.horizontal(|ui| {
+                        let is_pixel = v_preset.is_pixel_counter;
+                        let is_single_pixel = v_preset.use_color_matching && v_preset.search_region_is_single_pixel && !v_preset.is_pixel_counter;
+                        let supports_move_mouse = !is_pixel && !is_single_pixel;
+                        let show_detection_tuning = v_preset.use_color_matching || v_preset.is_pixel_counter;
+
+                        Self::render_start_vision_move_mouse_controls(
+                            ui,
+                            step,
+                            language,
+                            supports_move_mouse,
+                            show_detection_tuning,
+                            false,
+                            live_sync,
+                        );
+                    });
+                    ui.end_row();
+                }
+            });
+
+        ui.add_space(2.0);
     }
 
-    fn render_vision_step_preset_selector_and_manual_controls(
+    fn is_vision_step_manual(step: &MacroStep, vision_presets: &[crate::model::VisionPreset]) -> bool {
+        let active_preset_id = step.key.trim().parse::<u32>().ok();
+        step.key.trim().eq_ignore_ascii_case("manual")
+            || match step.key.trim() {
+                "preset_none" | "" => false,
+                k if active_preset_id.is_some() => {
+                    let pid = active_preset_id.unwrap();
+                    let _ = k;
+                    vision_presets
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map_or(false, |p| p.name.starts_with("Manual Vision #"))
+                }
+                _ => true,
+            }
+    }
+
+    fn ensure_manual_vision_preset_for_step(
+        step: &mut MacroStep,
+        vision_presets: &mut Vec<crate::model::VisionPreset>,
+        live_sync: &mut bool,
+    ) -> u32 {
+        let active_preset_id = step.key.trim().parse::<u32>().ok();
+        if let Some(id) = active_preset_id
+            && vision_presets
+                .iter()
+                .any(|p| p.id == id && p.name.starts_with("Manual Vision #"))
+        {
+            return id;
+        }
+        let next_id = vision_presets.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        let mut new_p = crate::model::VisionPreset::default();
+        new_p.id = next_id;
+        new_p.name = format!("Manual Vision #{}", next_id);
+        new_p.color_tolerance = step.vision_color_tolerance;
+        new_p.use_color_matching = true;
+        if let Some(c) = Self::parse_rgb_color(&step.if_target_color) {
+            new_p.target_color = Some(crate::model::RgbaColor {
+                r: c.r(),
+                g: c.g(),
+                b: c.b(),
+                a: c.a(),
+            });
+        }
+        vision_presets.push(new_p);
+        step.key = next_id.to_string();
+        *live_sync = true;
+        next_id
+    }
+
+    fn render_vision_step_controls(
         ui: &mut egui::Ui,
         language: UiLanguage,
         group_id: u32,
         preset_id: u32,
         step_id: impl std::fmt::Display,
+        window_salt: impl std::hash::Hash + Copy,
+        outputs_salt: impl std::hash::Hash,
         step: &mut MacroStep,
         vision_presets: &mut Vec<crate::model::VisionPreset>,
         image_search_preset_options: &[(u32, String)],
+        open_window_infos: &[crate::window_list::WindowInfo],
+        vietnamese_input_enabled: bool,
+        vietnamese_input_mode: crate::model::VietnameseInputMode,
         pending_vision_capture: &mut Option<(u32, crate::ui::VisionCaptureMode)>,
         live_sync: &mut bool,
     ) {
+        let step_id_str = step_id.to_string();
         let active_preset_id = step.key.trim().parse::<u32>().ok();
-        let is_manual_current = step.key.trim().eq_ignore_ascii_case("manual") || match step.key.trim() {
-            "preset_none" => false,
-            "" => false,
-            k if k.parse::<u32>().is_ok() => {
-                let pid = k.parse::<u32>().unwrap();
-                vision_presets.iter().find(|p| p.id == pid).map_or(false, |p| p.name.starts_with("Manual Vision #"))
-            },
-            _ => true,
-        };
-
-        let mut is_manual = is_manual_current;
+        let mut is_manual = Self::is_vision_step_manual(step, vision_presets);
+        if is_manual {
+            Self::ensure_manual_vision_preset_for_step(step, vision_presets, live_sync);
+        }
 
         ui.vertical(|ui| {
+            // Row 1: Manual/Preset selector + ScanVisionOnce/StartVisionSearch inline controls
             ui.horizontal(|ui| {
-                if ui.checkbox(&mut is_manual, Self::tr_lang(language, "Manual", "Thủ công")).changed() {
+                if ui
+                    .checkbox(&mut is_manual, Self::tr_lang(language, "Manual", "Thủ công"))
+                    .changed()
+                {
                     if is_manual {
                         step.vision_collapsed = false;
-                        if active_preset_id.is_none() || !vision_presets.iter().any(|p| Some(p.id) == active_preset_id && p.name.starts_with("Manual Vision #")) {
-                            let next_id = vision_presets.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-                            let mut new_p = crate::model::VisionPreset::default();
-                            new_p.id = next_id;
-                            new_p.name = format!("Manual Vision #{}", next_id);
-                            new_p.color_tolerance = step.vision_color_tolerance;
-                            new_p.use_color_matching = true;
-                            if let Some(c) = Self::parse_rgb_color(&step.if_target_color) {
-                                new_p.target_color = Some(crate::model::RgbaColor { r: c.r(), g: c.g(), b: c.b(), a: c.a() });
-                            }
-                            vision_presets.push(new_p);
-                            step.key = next_id.to_string();
-                        }
+                        Self::ensure_manual_vision_preset_for_step(step, vision_presets, live_sync);
+                    } else if let Some(first_opt) = image_search_preset_options.first() {
+                        step.key = first_opt.0.to_string();
                     } else {
-                        if let Some(first_opt) = image_search_preset_options.first() {
-                            step.key = first_opt.0.to_string();
-                        } else {
-                            step.key = "preset_none".to_string();
-                        }
+                        step.key = "preset_none".to_string();
                     }
                     *live_sync = true;
                 }
@@ -2132,26 +2229,30 @@ impl CrosshairApp {
                         "Select image search preset",
                         language,
                     );
-                    egui::ComboBox::from_id_salt((group_id, preset_id, step_id.to_string(), "vision-step-preset-combo"))
-                        .width(130.0)
+                    egui::ComboBox::from_id_salt((group_id, preset_id, step_id_str, "vision-step-preset-combo"))
+                        .width(120.0)
                         .truncate()
                         .selected_text(selected_label)
                         .show_ui(ui, |ui| {
-                            let (image_presets, color_presets, pixel_presets): (Vec<_>, Vec<_>, Vec<_>) = vision_presets.iter().fold(
-                                (Vec::new(), Vec::new(), Vec::new()),
-                                |(mut img, mut col, mut pix), p| {
-                                    if p.is_pixel_counter {
-                                        pix.push(p);
-                                    } else if p.use_color_matching {
-                                        col.push(p);
-                                    } else {
-                                        img.push(p);
-                                    }
-                                    (img, col, pix)
-                                }
-                            );
+                            let (image_presets, color_presets, pixel_presets): (Vec<_>, Vec<_>, Vec<_>) =
+                                vision_presets.iter().fold(
+                                    (Vec::new(), Vec::new(), Vec::new()),
+                                    |(mut img, mut col, mut pix), p| {
+                                        if p.is_pixel_counter {
+                                            pix.push(p);
+                                        } else if p.use_color_matching {
+                                            col.push(p);
+                                        } else {
+                                            img.push(p);
+                                        }
+                                        (img, col, pix)
+                                    },
+                                );
                             if !image_presets.is_empty() {
-                                ui.colored_label(egui::Color32::from_rgb(0, 191, 255), Self::tr_lang(language, "Image Detect", "Phát hiện ảnh"));
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(0, 191, 255),
+                                    Self::tr_lang(language, "Image Detect", "Phát hiện ảnh"),
+                                );
                                 ui.separator();
                                 for p in &image_presets {
                                     if ui.selectable_label(active_preset_id == Some(p.id), &p.name).clicked() {
@@ -2163,7 +2264,10 @@ impl CrosshairApp {
                                 if !image_presets.is_empty() {
                                     ui.add_space(4.0);
                                 }
-                                ui.colored_label(egui::Color32::from_rgb(0, 250, 154), Self::tr_lang(language, "Color Detect", "Phát hiện màu"));
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(0, 250, 154),
+                                    Self::tr_lang(language, "Color Detect", "Phát hiện màu"),
+                                );
                                 ui.separator();
                                 for p in &color_presets {
                                     if ui.selectable_label(active_preset_id == Some(p.id), &p.name).clicked() {
@@ -2175,7 +2279,10 @@ impl CrosshairApp {
                                 if !image_presets.is_empty() || !color_presets.is_empty() {
                                     ui.add_space(4.0);
                                 }
-                                ui.colored_label(egui::Color32::from_rgb(255, 182, 193), Self::tr_lang(language, "Pixel Counter", "Đếm pixel"));
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(255, 182, 193),
+                                    Self::tr_lang(language, "Pixel Counter", "Đếm pixel"),
+                                );
                                 ui.separator();
                                 for p in &pixel_presets {
                                     if ui.selectable_label(active_preset_id == Some(p.id), &p.name).clicked() {
@@ -2185,41 +2292,105 @@ impl CrosshairApp {
                             }
                         });
                 }
+
+                let selected_id = step.key.trim().parse::<u32>().ok();
+                let selected_vision_preset = Self::vision_preset_by_id(vision_presets, selected_id);
+                let is_pixel = selected_vision_preset.is_some_and(|p| p.is_pixel_counter);
+                let is_single_pixel = selected_vision_preset.is_some_and(|p| {
+                    p.use_color_matching && p.search_region_is_single_pixel && !p.is_pixel_counter
+                });
+                let show_detection_tuning = selected_vision_preset
+                    .is_some_and(|p| p.use_color_matching || p.is_pixel_counter);
+                let supports_move_mouse = selected_id.is_some() && !is_pixel && !is_single_pixel;
+
+                if step.action == MacroAction::StartVisionSearch && (supports_move_mouse || show_detection_tuning) {
+                    Self::render_start_vision_move_mouse_controls(
+                        ui,
+                        step,
+                        language,
+                        supports_move_mouse,
+                        show_detection_tuning,
+                        is_manual,
+                        live_sync,
+                    );
+                } else if !is_manual && matches!(step.action, MacroAction::StartVisionSearch | MacroAction::StopVision) {
+                    ui.add_space(4.0);
+                    ui.weak(Self::tr_lang(language, "(Mouse move only)", "(Mouse move only)"));
+                }
+
+                if step.action == MacroAction::ScanVisionOnce {
+                    ui.add_space(4.0);
+                    let none_label = if is_manual {
+                        Self::tr_lang(language, "Entire Screen", "Toàn màn hình")
+                    } else {
+                        Self::tr_lang(language, "Preset / Screen", "Preset / Màn hình")
+                    };
+                    *live_sync |= Self::render_window_target_combo_with_duplicate_mode(
+                        ui,
+                        language,
+                        window_salt,
+                        &none_label,
+                        &mut step.vision_target_window,
+                        &mut step.vision_match_duplicate_window_titles,
+                        open_window_infos,
+                        105.0,
+                        true,
+                    );
+                    if is_single_pixel {
+                        ui.label(Self::tr_lang(language, "Color Var:", "Color Var:"));
+                        let prev_override = ui.visuals().override_text_color;
+                        ui.visuals_mut().override_text_color = None;
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut step.if_variable_name)
+                                .hint_text("color_var")
+                                .desired_width(92.0),
+                        );
+                        ui.visuals_mut().override_text_color = prev_override;
+                        Self::apply_vietnamese_input_if_changed(
+                            &resp,
+                            vietnamese_input_enabled,
+                            vietnamese_input_mode,
+                            &mut step.if_variable_name,
+                        );
+                        *live_sync |= resp.changed();
+                    } else {
+                        Self::render_scan_vision_outputs_dropdown(
+                            ui,
+                            step,
+                            is_pixel,
+                            language,
+                            vietnamese_input_enabled,
+                            vietnamese_input_mode,
+                            live_sync,
+                            outputs_salt,
+                        );
+                    }
+                    if supports_move_mouse || show_detection_tuning {
+                        let tol_before = step.vision_color_tolerance;
+                        Self::render_scan_vision_move_mouse_controls(
+                            ui,
+                            step,
+                            language,
+                            supports_move_mouse,
+                            show_detection_tuning,
+                            live_sync,
+                        );
+                        if is_manual && step.vision_color_tolerance != tol_before {
+                            if let Some(pid) = selected_id
+                                && let Some(vp) = vision_presets.iter_mut().find(|p| p.id == pid)
+                            {
+                                vp.color_tolerance = step.vision_color_tolerance;
+                            }
+                        }
+                    }
+                }
             });
 
+            // Row 2: Manual configuration drawer directly beneath Row 1 (not crowding Row 1 rightward)
             if is_manual && !step.vision_collapsed {
-                let active_preset_id = step.key.trim().parse::<u32>().ok();
-                let pid = if let Some(id) = active_preset_id {
-                    if vision_presets.iter().any(|p| p.id == id) {
-                        id
-                    } else {
-                        let next_id = vision_presets.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-                        let mut new_p = crate::model::VisionPreset::default();
-                        new_p.id = next_id;
-                        new_p.name = format!("Manual Vision #{}", next_id);
-                        new_p.color_tolerance = step.vision_color_tolerance;
-                        new_p.use_color_matching = true;
-                        vision_presets.push(new_p);
-                        step.key = next_id.to_string();
-                        *live_sync = true;
-                        next_id
-                    }
-                } else {
-                    let next_id = vision_presets.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-                    let mut new_p = crate::model::VisionPreset::default();
-                    new_p.id = next_id;
-                    new_p.name = format!("Manual Vision #{}", next_id);
-                    new_p.color_tolerance = step.vision_color_tolerance;
-                    new_p.use_color_matching = true;
-                    vision_presets.push(new_p);
-                    step.key = next_id.to_string();
-                    *live_sync = true;
-                    next_id
-                };
-
+                let pid = Self::ensure_manual_vision_preset_for_step(step, vision_presets, live_sync);
                 if let Some(v_preset_idx) = vision_presets.iter().position(|p| p.id == pid) {
                     let mut v_preset = vision_presets[v_preset_idx].clone();
-                    ui.add_space(2.0);
                     Self::render_vision_step_manual_controls(
                         ui,
                         language,
@@ -5821,6 +5992,18 @@ impl CrosshairApp {
                 }
             }
         }
+        let mut defined_suggestion_names = std::collections::HashSet::new();
+        for (const_name, _) in &self.state.global_constants {
+            if !self.state.disabled_global_constants.contains(const_name) {
+                defined_suggestion_names.insert(const_name.clone());
+            }
+        }
+        for name in self.collect_all_macro_defined_variables() {
+            if !name.contains('.') {
+                suggestion_names.insert(name.clone());
+                defined_suggestion_names.insert(name);
+            }
+        }
         for name in self.collect_all_macro_referenced_variables() {
             if !name.contains('.') {
                 suggestion_names.insert(name);
@@ -5832,6 +6015,17 @@ impl CrosshairApp {
             for name in vars.keys() {
                 if !name.contains('.') {
                     suggestion_names.insert(name.clone());
+                    defined_suggestion_names.insert(name.clone());
+                    writable_suggestion_names.insert(name.clone());
+                }
+            }
+        }
+        {
+            let text_vars = crate::overlay::TEXT_VARIABLES.lock();
+            for name in text_vars.keys() {
+                if !name.contains('.') {
+                    suggestion_names.insert(name.clone());
+                    defined_suggestion_names.insert(name.clone());
                     writable_suggestion_names.insert(name.clone());
                 }
             }
@@ -5861,6 +6055,10 @@ impl CrosshairApp {
             mem.data.insert_temp(
                 egui::Id::new("macro_variable_suggestion_names"),
                 suggestion_names,
+            );
+            mem.data.insert_temp(
+                egui::Id::new("macro_variable_defined_suggestion_names"),
+                defined_suggestion_names,
             );
             mem.data.insert_temp(
                 egui::Id::new("macro_variable_writable_suggestion_names"),
@@ -9550,108 +9748,23 @@ impl CrosshairApp {
                                                          | MacroAction::ScanVisionOnce
                                                          | MacroAction::StopVision
                                                 ) {
-                                                    Self::render_vision_step_preset_selector_and_manual_controls(
+                                                    Self::render_vision_step_controls(
                                                         ui,
                                                         language,
                                                         group.id,
                                                         preset.id,
                                                         0,
+                                                        (group.id, preset.id, "hold-stop-vision-target-window"),
+                                                        (group.id, preset.id, "hold-stop-vision-outputs"),
                                                         step,
                                                         &mut self.state.vision_presets,
                                                         &image_search_preset_options,
+                                                        &self.open_window_infos,
+                                                        self.state.vietnamese_input_enabled,
+                                                        self.state.vietnamese_input_mode,
                                                         &mut pending_vision_step_capture,
                                                         &mut live_sync,
                                                     );
-
-                                                 let selected_id = step.key.trim().parse::<u32>().ok();
-                                                 let selected_vision_preset = Self::vision_preset_by_id(
-                                                        &self.state.vision_presets,
-                                                        selected_id,
-                                                    );
-                                                 let is_pixel = selected_vision_preset
-                                                        .is_some_and(|preset| preset.is_pixel_counter);
-                                                 let is_single_pixel = selected_vision_preset.is_some_and(|preset| {
-                                                        preset.use_color_matching
-                                                            && preset.search_region_is_single_pixel
-                                                            && !preset.is_pixel_counter
-                                                    });
-                                                 let show_detection_tuning = selected_vision_preset.is_some_and(|preset| {
-                                                        preset.use_color_matching || preset.is_pixel_counter
-                                                    });
-                                                 let is_manual = step.key.trim().eq_ignore_ascii_case("manual") || selected_id.map_or(false, |id| self.state.vision_presets.iter().find(|p| p.id == id).map_or(false, |p| p.name.starts_with("Manual Vision #")));
-                                                 let supports_move_mouse = selected_id.is_some() && !is_pixel && !is_single_pixel;
-                                                    if step.action == MacroAction::StartVisionSearch && (supports_move_mouse || show_detection_tuning) {
-                                                        Self::render_start_vision_move_mouse_controls(
-                                                            ui,
-                                                            step,
-                                                            language,
-                                                            supports_move_mouse,
-                                                            show_detection_tuning,
-                                                            is_manual,
-                                                            &mut live_sync,
-                                                        );
-                                                    } else if matches!(step.action, MacroAction::StartVisionSearch | MacroAction::StopVision) {
-                                                        ui.add_space(4.0);
-                                                        ui.weak(Self::tr_lang(language, "(Mouse move only)", "(Mouse move only)"));
-                                                    }
-                                                                                                   if step.action == MacroAction::ScanVisionOnce {
-                                                      ui.add_space(4.0);
-                                                      let none_label = if is_manual {
-                                                          Self::tr_lang(
-                                                              language,
-                                                              "Entire Screen",
-                                                              "Toàn màn hình",
-                                                          )
-                                                      } else {
-                                                          Self::tr_lang(
-                                                              language,
-                                                              "Preset / Screen",
-                                                              "Preset / Màn hình",
-                                                          )
-                                                      };
-                                                      live_sync |= Self::render_window_target_combo_with_duplicate_mode(
-                                                          ui,
-                                                          language,
-                                                          (group.id, preset.id, "hold-stop-vision-target-window"),
-                                                          &none_label,
-                                                          &mut step.vision_target_window,
-                                                          &mut step.vision_match_duplicate_window_titles,
-                                                          &self.open_window_infos,
-                                                          135.0,
-                                                          true,
-                                                      );
-                                                      if is_single_pixel {
-                                                          ui.label(Self::tr_lang(language, "Color Var:", "Color Var:"));
-                                                          let prev_override = ui.visuals().override_text_color;
-                                                          ui.visuals_mut().override_text_color = None;
-                                                          let resp = ui.add(egui::TextEdit::singleline(&mut step.if_variable_name).hint_text("color_var").desired_width(100.0));
-                                                          ui.visuals_mut().override_text_color = prev_override;
-                                                          Self::apply_vietnamese_input_if_changed(&resp, self.state.vietnamese_input_enabled, self.state.vietnamese_input_mode, &mut step.if_variable_name);
-                                                          live_sync |= resp.changed();
-                                                      } else {
-                                                           Self::render_scan_vision_outputs_dropdown(
-                                                               ui,
-                                                               step,
-                                                               is_pixel,
-                                                               language,
-                                                               self.state.vietnamese_input_enabled,
-                                                               self.state.vietnamese_input_mode,
-                                                               &mut live_sync,
-                                                               (group.id, preset.id, "hold-stop-vision-outputs"),
-                                                           );
-                                                       }
-if supports_move_mouse || show_detection_tuning {
-                                                          Self::render_scan_vision_move_mouse_controls(
-                                                              ui,
-                                                              step,
-                                                              language,
-                                                              supports_move_mouse,
-                                                              show_detection_tuning,
-                                                              is_manual,
-                                                              &mut live_sync,
-                                                          );
-                                                      }
-                                                  }
                                                 } else if step.action == MacroAction::ApplyMouseSensitivityPreset {
                                                     live_sync |= ui.checkbox(&mut step.manual_mouse_sensitivity, Self::tr_lang(language, "Manual", "Manual")).changed();
                                                     if step.manual_mouse_sensitivity {
@@ -11839,108 +11952,23 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                                                          | MacroAction::ScanVisionOnce
                                                          | MacroAction::StopVision
                                                 ) {
-                                                    Self::render_vision_step_preset_selector_and_manual_controls(
+                                                    Self::render_vision_step_controls(
                                                         ui,
                                                         language,
                                                         group.id,
                                                         preset.id,
                                                         0,
+                                                        (group.id, preset.id, "press-stop-vision-target-window"),
+                                                        (group.id, preset.id, "press-stop-vision-outputs"),
                                                         step,
                                                         &mut self.state.vision_presets,
                                                         &image_search_preset_options,
+                                                        &self.open_window_infos,
+                                                        self.state.vietnamese_input_enabled,
+                                                        self.state.vietnamese_input_mode,
                                                         &mut pending_vision_step_capture,
                                                         &mut live_sync,
                                                     );
-
-                                                 let selected_id = step.key.trim().parse::<u32>().ok();
-                                                 let selected_vision_preset = Self::vision_preset_by_id(
-                                                        &self.state.vision_presets,
-                                                        selected_id,
-                                                    );
-                                                 let is_pixel = selected_vision_preset
-                                                        .is_some_and(|preset| preset.is_pixel_counter);
-                                                 let is_single_pixel = selected_vision_preset.is_some_and(|preset| {
-                                                        preset.use_color_matching
-                                                            && preset.search_region_is_single_pixel
-                                                            && !preset.is_pixel_counter
-                                                    });
-                                                 let show_detection_tuning = selected_vision_preset.is_some_and(|preset| {
-                                                        preset.use_color_matching || preset.is_pixel_counter
-                                                    });
-                                                 let is_manual = step.key.trim().eq_ignore_ascii_case("manual") || selected_id.map_or(false, |id| self.state.vision_presets.iter().find(|p| p.id == id).map_or(false, |p| p.name.starts_with("Manual Vision #")));
-                                                 let supports_move_mouse = selected_id.is_some() && !is_pixel && !is_single_pixel;
-                                                    if step.action == MacroAction::StartVisionSearch && (supports_move_mouse || show_detection_tuning) {
-                                                        Self::render_start_vision_move_mouse_controls(
-                                                            ui,
-                                                            step,
-                                                            language,
-                                                            supports_move_mouse,
-                                                            show_detection_tuning,
-                                                            is_manual,
-                                                            &mut live_sync,
-                                                        );
-                                                    } else if matches!(step.action, MacroAction::StartVisionSearch | MacroAction::StopVision) {
-                                                        ui.add_space(4.0);
-                                                        ui.weak(Self::tr_lang(language, "(Mouse move only)", "(Mouse move only)"));
-                                                    }
-                                                                                                   if step.action == MacroAction::ScanVisionOnce {
-                                                      ui.add_space(4.0);
-                                                      let none_label = if is_manual {
-                                                          Self::tr_lang(
-                                                              language,
-                                                              "Entire Screen",
-                                                              "Toàn màn hình",
-                                                          )
-                                                      } else {
-                                                          Self::tr_lang(
-                                                              language,
-                                                              "Preset / Screen",
-                                                              "Preset / Màn hình",
-                                                          )
-                                                      };
-                                                      live_sync |= Self::render_window_target_combo_with_duplicate_mode(
-                                                          ui,
-                                                          language,
-                                                          (group.id, preset.id, "press-stop-vision-target-window"),
-                                                          &none_label,
-                                                          &mut step.vision_target_window,
-                                                          &mut step.vision_match_duplicate_window_titles,
-                                                          &self.open_window_infos,
-                                                          135.0,
-                                                          true,
-                                                      );
-                                                      if is_single_pixel {
-                                                          ui.label(Self::tr_lang(language, "Color Var:", "Color Var:"));
-                                                          let prev_override = ui.visuals().override_text_color;
-                                                          ui.visuals_mut().override_text_color = None;
-                                                          let resp = ui.add(egui::TextEdit::singleline(&mut step.if_variable_name).hint_text("color_var").desired_width(100.0));
-                                                          ui.visuals_mut().override_text_color = prev_override;
-                                                          Self::apply_vietnamese_input_if_changed(&resp, self.state.vietnamese_input_enabled, self.state.vietnamese_input_mode, &mut step.if_variable_name);
-                                                          live_sync |= resp.changed();
-                                                      } else {
-                                                           Self::render_scan_vision_outputs_dropdown(
-                                                               ui,
-                                                               step,
-                                                               is_pixel,
-                                                               language,
-                                                               self.state.vietnamese_input_enabled,
-                                                               self.state.vietnamese_input_mode,
-                                                               &mut live_sync,
-                                                               (group.id, preset.id, "press-stop-vision-outputs"),
-                                                           );
-                                                       }
-if supports_move_mouse || show_detection_tuning {
-                                                          Self::render_scan_vision_move_mouse_controls(
-                                                              ui,
-                                                              step,
-                                                              language,
-                                                              supports_move_mouse,
-                                                              show_detection_tuning,
-                                                              is_manual,
-                                                              &mut live_sync,
-                                                          );
-                                                      }
-                                                  }
                                                 } else if step.action == MacroAction::ApplyMouseSensitivityPreset {
                                                     live_sync |= ui.checkbox(&mut step.manual_mouse_sensitivity, Self::tr_lang(language, "Manual", "Manual")).changed();
                                                     if step.manual_mouse_sensitivity {
@@ -15176,108 +15204,23 @@ if supports_move_mouse || show_detection_tuning {
                                                          | MacroAction::ScanVisionOnce
                                                          | MacroAction::StopVision
                                                 ) {
-                                                    Self::render_vision_step_preset_selector_and_manual_controls(
+                                                    Self::render_vision_step_controls(
                                                         ui,
                                                         language,
                                                         group.id,
                                                         preset.id,
                                                         step_index,
+                                                        (group.id, preset.id, step_index, "vision-target-window-step"),
+                                                        (group.id, preset.id, step_index, "vision-outputs-rt"),
                                                         step,
                                                         &mut self.state.vision_presets,
                                                         &image_search_preset_options,
+                                                        &self.open_window_infos,
+                                                        self.state.vietnamese_input_enabled,
+                                                        self.state.vietnamese_input_mode,
                                                         &mut pending_vision_step_capture,
                                                         &mut live_sync,
                                                     );
-
-                                                let selected_id = step.key.trim().parse::<u32>().ok();
-                                                let selected_vision_preset = Self::vision_preset_by_id(
-                                                        &self.state.vision_presets,
-                                                        selected_id,
-                                                    );
-                                                     let is_pixel = selected_vision_preset
-                                                        .is_some_and(|preset| preset.is_pixel_counter);
-                                                     let is_single_pixel = selected_vision_preset.is_some_and(|preset| {
-                                                        preset.use_color_matching
-                                                            && preset.search_region_is_single_pixel
-                                                            && !preset.is_pixel_counter
-                                                    });
-                                                     let show_detection_tuning = selected_vision_preset.is_some_and(|preset| {
-                                                        preset.use_color_matching || preset.is_pixel_counter
-                                                    });
-                                                     let is_manual = step.key.trim().eq_ignore_ascii_case("manual") || selected_id.map_or(false, |id| self.state.vision_presets.iter().find(|p| p.id == id).map_or(false, |p| p.name.starts_with("Manual Vision #")));
-                                                     let supports_move_mouse = selected_id.is_some() && !is_pixel && !is_single_pixel;
-                                                    if step.action == MacroAction::StartVisionSearch && (supports_move_mouse || show_detection_tuning) {
-                                                        Self::render_start_vision_move_mouse_controls(
-                                                            ui,
-                                                            step,
-                                                            language,
-                                                            supports_move_mouse,
-                                                            show_detection_tuning,
-                                                            is_manual,
-                                                            &mut live_sync,
-                                                        );
-                                                    } else if matches!(step.action, MacroAction::StartVisionSearch | MacroAction::StopVision) {
-                                                        ui.add_space(4.0);
-                                                        ui.weak(Self::tr_lang(language, "(Mouse move only)", "(Mouse move only)"));
-                                                    }
-                                                                                                           if step.action == MacroAction::ScanVisionOnce {
-                                                          ui.add_space(4.0);
-                                                          let none_label = if is_manual {
-                                                              Self::tr_lang(
-                                                                  language,
-                                                                  "Entire Screen",
-                                                                  "Toàn màn hình",
-                                                              )
-                                                          } else {
-                                                              Self::tr_lang(
-                                                                  language,
-                                                                  "Preset / Screen",
-                                                                  "Preset / Màn hình",
-                                                              )
-                                                          };
-                                                          live_sync |= Self::render_window_target_combo_with_duplicate_mode(
-                                                              ui,
-                                                              language,
-                                                              (group.id, preset.id, step_index, "vision-target-window-step"),
-                                                              &none_label,
-                                                              &mut step.vision_target_window,
-                                                              &mut step.vision_match_duplicate_window_titles,
-                                                              &self.open_window_infos,
-                                                              135.0,
-                                                              true,
-                                                          );
-                                                          if is_single_pixel {
-                                                              ui.label(Self::tr_lang(language, "Color Var:", "Color Var:"));
-                                                              let prev_override = ui.visuals().override_text_color;
-                                                              ui.visuals_mut().override_text_color = None;
-                                                              let resp = ui.add(egui::TextEdit::singleline(&mut step.if_variable_name).hint_text("color_var").desired_width(100.0));
-                                                              ui.visuals_mut().override_text_color = prev_override;
-                                                              Self::apply_vietnamese_input_if_changed(&resp, self.state.vietnamese_input_enabled, self.state.vietnamese_input_mode, &mut step.if_variable_name);
-                                                              live_sync |= resp.changed();
-                                                          } else {
-                                                               Self::render_scan_vision_outputs_dropdown(
-                                                                   ui,
-                                                                   step,
-                                                                   is_pixel,
-                                                                   language,
-                                                                   self.state.vietnamese_input_enabled,
-                                                                   self.state.vietnamese_input_mode,
-                                                                   &mut live_sync,
-                                                                   (group.id, preset.id, step_index, "vision-outputs-rt"),
-                                                               );
-                                                           }
-if supports_move_mouse || show_detection_tuning {
-                                                              Self::render_scan_vision_move_mouse_controls(
-                                                                  ui,
-                                                                  step,
-                                                                  language,
-                                                                  supports_move_mouse,
-                                                                  show_detection_tuning,
-                                                                  is_manual,
-                                                                  &mut live_sync,
-                                                              );
-                                                          }
-                                                      }
                                                 } else if step.action == MacroAction::EnableZoomPreset {
                                                     let selected_id = step.key.trim().parse::<u32>().ok();
                                                     let selected_label = selected_id
@@ -16721,107 +16664,23 @@ if supports_move_mouse || show_detection_tuning {
                                                 } else if matches!(step.action, MacroAction::StartVisionSearch
                                                          | MacroAction::ScanVisionOnce
                                                          | MacroAction::StopVision | MacroAction::StopVisionWait) {
-                                                     Self::render_vision_step_preset_selector_and_manual_controls(
-                                                         ui,
-                                                         language,
-                                                         group.id,
-                                                         preset.id,
-                                                         step_index,
-                                                         step,
-                                                         &mut self.state.vision_presets,
-                                                         &image_search_preset_options,
-                                                         &mut pending_vision_step_capture,
-                                                         &mut live_sync,
-                                                     );
-                                                     let selected_id = step.key.trim().parse::<u32>().ok();
-                                                     let selected_vision_preset = Self::vision_preset_by_id(
-                                                         &self.state.vision_presets,
-                                                         selected_id,
-                                                     );
-                                                     let is_manual = step.key.trim().eq_ignore_ascii_case("manual") || selected_id.map_or(false, |id| self.state.vision_presets.iter().find(|p| p.id == id).map_or(false, |p| p.name.starts_with("Manual Vision #")));
-                                                     let is_pixel = selected_vision_preset
-                                                         .is_some_and(|preset| preset.is_pixel_counter);
-                                                     let is_single_pixel = selected_vision_preset.is_some_and(|preset| {
-                                                         preset.use_color_matching
-                                                             && preset.search_region_is_single_pixel
-                                                             && !preset.is_pixel_counter
-                                                     });
-                                                     let show_detection_tuning = selected_vision_preset.is_some_and(|preset| {
-                                                         preset.use_color_matching || preset.is_pixel_counter
-                                                     });
-                                                     let supports_move_mouse = selected_id.is_some() && !is_pixel && !is_single_pixel;
-                                                     if step.action == MacroAction::StartVisionSearch && (supports_move_mouse || show_detection_tuning) {
-                                                         Self::render_start_vision_move_mouse_controls(
-                                                             ui,
-                                                             step,
-                                                             language,
-                                                             supports_move_mouse,
-                                                             show_detection_tuning,
-                                                             is_manual,
-                                                             &mut live_sync,
-                                                         );
-                                                     } else if !is_manual && matches!(step.action, MacroAction::StartVisionSearch | MacroAction::StopVision) {
-                                                         ui.add_space(4.0);
-                                                         ui.weak(Self::tr_lang(language, "(Mouse move only)", "(Mouse move only)"));
-                                                     }
-                                                     if step.action == MacroAction::ScanVisionOnce {
-                                                          ui.add_space(4.0);
-                                                          let none_label = if is_manual {
-                                                              Self::tr_lang(
-                                                                  language,
-                                                                  "Entire Screen",
-                                                                  "Toàn màn hình",
-                                                              )
-                                                          } else {
-                                                              Self::tr_lang(
-                                                                  language,
-                                                                  "Preset / Screen",
-                                                                  "Preset / Màn hình",
-                                                              )
-                                                          };
-                                                          live_sync |= Self::render_window_target_combo_with_duplicate_mode(
-                                                              ui,
-                                                              language,
-                                                              (group.id, preset.id, step_index, "vision-target-window-reg"),
-                                                              &none_label,
-                                                              &mut step.vision_target_window,
-                                                              &mut step.vision_match_duplicate_window_titles,
-                                                              &self.open_window_infos,
-                                                              115.0,
-                                                              true,
-                                                          );
-                                                          if is_single_pixel {
-                                                              ui.label(Self::tr_lang(language, "Color Var:", "Color Var:"));
-                                                              let prev_override = ui.visuals().override_text_color;
-                                                              ui.visuals_mut().override_text_color = None;
-                                                              let resp = ui.add(egui::TextEdit::singleline(&mut step.if_variable_name).hint_text("color_var").desired_width(100.0));
-                                                              ui.visuals_mut().override_text_color = prev_override;
-                                                              Self::apply_vietnamese_input_if_changed(&resp, self.state.vietnamese_input_enabled, self.state.vietnamese_input_mode, &mut step.if_variable_name);
-                                                              live_sync |= resp.changed();
-                                                          } else {
-                                                               Self::render_scan_vision_outputs_dropdown(
-                                                                   ui,
-                                                                   step,
-                                                                   is_pixel,
-                                                                   language,
-                                                                   self.state.vietnamese_input_enabled,
-                                                                   self.state.vietnamese_input_mode,
-                                                                   &mut live_sync,
-                                                                   (group.id, preset.id, step_index, "vision-outputs-reg"),
-                                                               );
-                                                           }
-if supports_move_mouse || show_detection_tuning {
-                                                              Self::render_scan_vision_move_mouse_controls(
-                                                                  ui,
-                                                                  step,
-                                                                  language,
-                                                                  supports_move_mouse,
-                                                                  show_detection_tuning,
-                                                                  is_manual,
-                                                                  &mut live_sync,
-                                                              );
-                                                          }
-                                                      }
+                                                    Self::render_vision_step_controls(
+                                                        ui,
+                                                        language,
+                                                        group.id,
+                                                        preset.id,
+                                                        step_index,
+                                                        (group.id, preset.id, step_index, "vision-target-window-reg"),
+                                                        (group.id, preset.id, step_index, "vision-outputs-reg"),
+                                                        step,
+                                                        &mut self.state.vision_presets,
+                                                        &image_search_preset_options,
+                                                        &self.open_window_infos,
+                                                        self.state.vietnamese_input_enabled,
+                                                        self.state.vietnamese_input_mode,
+                                                        &mut pending_vision_step_capture,
+                                                        &mut live_sync,
+                                                    );
                                                 } else {
                                                     let step_capture_target = CaptureRequest::MacroStepInput {
                                                         group_id: group.id,
@@ -18793,6 +18652,7 @@ if supports_move_mouse || show_detection_tuning {
             live_sync = true;
         }
         if live_sync || macro_presets_persist_requested {
+            self.sync_vision_presets();
             self.persist_macro_presets();
         }
         if clear_draw_geometry_step_preview {
@@ -18976,12 +18836,92 @@ if supports_move_mouse || show_detection_tuning {
                 if preset.hold_stop_step_enabled {
                     Self::collect_vars_from_step(&preset.hold_stop_step, &mut vars);
                 }
+                if preset.press_stop_step_enabled {
+                    Self::collect_vars_from_step(&preset.press_stop_step, &mut vars);
+                }
             }
         }
         let mut list: Vec<String> = vars.into_iter().collect();
         list.sort();
         self.macro_referenced_variables_cache = Some(list.clone());
         list
+    }
+
+    pub(crate) fn collect_all_macro_defined_variables(&self) -> std::collections::HashSet<String> {
+        let mut vars = std::collections::HashSet::new();
+        for group in &self.state.macro_groups {
+            for preset in &group.presets {
+                for step in &preset.steps {
+                    Self::collect_defined_vars_from_step(step, &mut vars);
+                }
+                if preset.hold_stop_step_enabled {
+                    Self::collect_defined_vars_from_step(&preset.hold_stop_step, &mut vars);
+                }
+                if preset.press_stop_step_enabled {
+                    Self::collect_defined_vars_from_step(&preset.press_stop_step, &mut vars);
+                }
+            }
+        }
+        vars
+    }
+
+    pub(crate) fn collect_defined_vars_from_step(
+        step: &MacroStep,
+        vars: &mut std::collections::HashSet<String>,
+    ) {
+        if matches!(
+            step.action,
+            MacroAction::ScanVisionOnce | MacroAction::SetVariable
+        ) {
+            let name = step.if_variable_name.trim();
+            if !name.is_empty() && !name.contains('{') {
+                vars.insert(name.to_string());
+            }
+        }
+        if matches!(
+            step.action,
+            MacroAction::ReadMemory | MacroAction::ScanAob | MacroAction::ScanInstruction
+        ) {
+            let name = step.if_variable_name.trim();
+            if !name.is_empty() {
+                vars.insert(name.to_owned());
+                if step.action == MacroAction::ScanAob {
+                    vars.insert(format!("{name}_addr"));
+                    vars.insert(format!("{name}_val"));
+                    vars.insert(format!("{name}_count"));
+                } else if step.action == MacroAction::ScanInstruction
+                    && step.scan_instruction_target_count > 1
+                {
+                    vars.insert(format!("{name}_1"));
+                    vars.insert(format!("{name}_2"));
+                    vars.insert(format!("{name}_count"));
+                    vars.insert(format!("{name}_all"));
+                    vars.insert(format!("{name}_last"));
+                }
+            }
+        }
+        for output_var in [
+            step.vision_found_var.trim(),
+            step.vision_pos_var_x.trim(),
+            step.vision_pos_var_y.trim(),
+            step.vision_left_var_x.trim(),
+            step.vision_left_var_y.trim(),
+            step.vision_right_var_x.trim(),
+            step.vision_right_var_y.trim(),
+            step.vision_top_var_x.trim(),
+            step.vision_top_var_y.trim(),
+            step.vision_bottom_var_x.trim(),
+            step.vision_bottom_var_y.trim(),
+            step.ocr_success_var.trim(),
+            step.ocr_pos_var_x.trim(),
+            step.ocr_pos_var_y.trim(),
+            step.ocr_numeric_var.trim(),
+            step.ocr_text_var.trim(),
+        ] {
+            if !output_var.is_empty() {
+                vars.insert(output_var.to_string());
+            }
+        }
     }
 
     pub(crate) fn collect_vars_from_step(
@@ -21372,7 +21312,60 @@ if supports_move_mouse || show_detection_tuning {
 
     fn dedupe_suggestions_preserve_order(suggestions: &mut Vec<String>) {
         let mut seen = std::collections::HashSet::new();
-        suggestions.retain(|item| seen.insert(item.to_lowercase()));
+        suggestions.retain(|item| seen.insert(item.clone()));
+    }
+
+    fn filter_and_rank_variable_suggestions(
+        query: &str,
+        suggestion_names: &[String],
+        defined_names: Option<&std::collections::HashSet<String>>,
+        include_builtins: bool,
+    ) -> Vec<String> {
+        let query_lower = query.to_lowercase();
+        let mut matched_vars: Vec<String> = Vec::new();
+        for name in suggestion_names {
+            let name_no_space = name.replace(' ', "");
+            if name_no_space.to_lowercase().starts_with(&query_lower) && name_no_space != query {
+                matched_vars.push(name_no_space);
+            }
+        }
+        Self::dedupe_suggestions_preserve_order(&mut matched_vars);
+        matched_vars.sort_by(|a, b| {
+            let a_exact = a.starts_with(query);
+            let b_exact = b.starts_with(query);
+            let a_def = defined_names.is_some_and(|set| set.contains(a));
+            let b_def = defined_names.is_some_and(|set| set.contains(b));
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| b_def.cmp(&a_def))
+                .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
+                .then_with(|| a.cmp(b))
+        });
+
+        let mut suggestions = Vec::new();
+        if include_builtins {
+            for builtin in Self::builtin_variable_suggestions() {
+                if builtin
+                    .to_ascii_lowercase()
+                    .starts_with(&query.to_ascii_lowercase())
+                    && !builtin.eq_ignore_ascii_case(query)
+                {
+                    suggestions.push((*builtin).to_string());
+                }
+            }
+        }
+        suggestions.extend(matched_vars);
+        for func in Self::builtin_expression_function_suggestions() {
+            if func
+                .to_ascii_lowercase()
+                .starts_with(&query.to_ascii_lowercase())
+                && !func.eq_ignore_ascii_case(query)
+            {
+                suggestions.push((*func).to_string());
+            }
+        }
+        Self::dedupe_suggestions_preserve_order(&mut suggestions);
+        suggestions
     }
 
     fn expression_suggestion_label(suggestion: &str, _timer_names: &[String]) -> String {
@@ -25218,6 +25211,12 @@ if supports_move_mouse || show_detection_tuning {
         if require_wrap_open && !wrap_open {
             return;
         }
+        let defined_names = ui.memory(|mem| {
+            mem.data
+                .get_temp::<std::collections::HashSet<String>>(egui::Id::new(
+                    "macro_variable_defined_suggestion_names",
+                ))
+        });
         let mut suggestions = Vec::new();
         if last_word_trimmed.contains('.') {
             let parts: Vec<&str> = last_word_trimmed.split('.').collect();
@@ -25236,37 +25235,15 @@ if supports_move_mouse || show_detection_tuning {
                     suggestions.push(full_prop);
                 }
             }
+            Self::dedupe_suggestions_preserve_order(&mut suggestions);
         } else {
-            for builtin in Self::builtin_variable_suggestions() {
-                if builtin
-                    .to_ascii_lowercase()
-                    .starts_with(&last_word_trimmed.to_ascii_lowercase())
-                    && !builtin.eq_ignore_ascii_case(&last_word_trimmed)
-                {
-                    suggestions.push((*builtin).to_string());
-                }
-            }
-            for name in &suggestion_names {
-                let name_no_space = name.replace(" ", "");
-                if name_no_space
-                    .to_lowercase()
-                    .starts_with(&last_word_trimmed.to_lowercase())
-                    && name_no_space.to_lowercase() != last_word_trimmed.to_lowercase()
-                {
-                    suggestions.push(name_no_space);
-                }
-            }
-            for func in Self::builtin_expression_function_suggestions() {
-                if func
-                    .to_ascii_lowercase()
-                    .starts_with(&last_word_trimmed.to_ascii_lowercase())
-                    && !func.eq_ignore_ascii_case(&last_word_trimmed)
-                {
-                    suggestions.push((*func).to_string());
-                }
-            }
+            suggestions = Self::filter_and_rank_variable_suggestions(
+                &last_word_trimmed,
+                &suggestion_names,
+                defined_names.as_ref(),
+                true,
+            );
         }
-        Self::dedupe_suggestions_preserve_order(&mut suggestions);
         if suggestions.is_empty() {
             return;
         }
@@ -25499,31 +25476,22 @@ if supports_move_mouse || show_detection_tuning {
         if last_word.is_empty() {
             return;
         }
-        let mut suggestions = Vec::new();
-        if last_word.contains('.') {
+        let defined_names = ui.memory(|mem| {
+            mem.data
+                .get_temp::<std::collections::HashSet<String>>(egui::Id::new(
+                    "macro_variable_defined_suggestion_names",
+                ))
+        });
+        let suggestions = if last_word.contains('.') {
             return;
         } else {
-            for name in &suggestion_names {
-                let name_no_space = name.replace(" ", "");
-                if name_no_space
-                    .to_lowercase()
-                    .starts_with(&last_word.to_lowercase())
-                    && name_no_space.to_lowercase() != last_word.to_lowercase()
-                {
-                    suggestions.push(name_no_space);
-                }
-            }
-            for func in Self::builtin_expression_function_suggestions() {
-                if func
-                    .to_ascii_lowercase()
-                    .starts_with(&last_word.to_ascii_lowercase())
-                    && !func.eq_ignore_ascii_case(&last_word)
-                {
-                    suggestions.push((*func).to_string());
-                }
-            }
-        }
-        Self::dedupe_suggestions_preserve_order(&mut suggestions);
+            Self::filter_and_rank_variable_suggestions(
+                &last_word,
+                &suggestion_names,
+                defined_names.as_ref(),
+                false,
+            )
+        };
         if suggestions.is_empty() {
             return;
         }
@@ -26587,6 +26555,58 @@ movups [rcx+00000088],xmm0
         let mut items2 = vec!["A", "B", "C", "D"];
         assert!(CrosshairApp::reorder_vec_by_indices(&mut items2, &[0], drop_idx2));
         assert_eq!(items2, vec!["B", "C", "A", "D"]);
+    }
+
+    #[test]
+    fn manual_vision_pixel_counter_picks_color_sample_and_multi_color() {
+        let mut pixel_counter = crate::model::VisionPreset::default();
+        pixel_counter.use_color_matching = true;
+        pixel_counter.is_pixel_counter = true;
+        pixel_counter.search_region_is_single_pixel = false;
+        assert_eq!(
+            CrosshairApp::manual_vision_color_pick_mode(&pixel_counter),
+            crate::ui::VisionCaptureMode::ColorSample
+        );
+
+        let c1 = crate::model::RgbaColor { r: 255, g: 0, b: 0, a: 255 };
+        let c2 = crate::model::RgbaColor { r: 0, g: 255, b: 0, a: 255 };
+        pixel_counter.target_colors = vec![c1, c2];
+        pixel_counter.target_color = Some(c1);
+        assert!(CrosshairApp::remove_vision_target_color_at(&mut pixel_counter, 0));
+        assert_eq!(pixel_counter.target_colors, vec![c2]);
+        assert_eq!(pixel_counter.target_color, Some(c2));
+
+        let mut single_px = crate::model::VisionPreset::default();
+        single_px.use_color_matching = true;
+        single_px.search_region_is_single_pixel = true;
+        single_px.is_pixel_counter = false;
+        assert_eq!(
+            CrosshairApp::manual_vision_color_pick_mode(&single_px),
+            crate::ui::VisionCaptureMode::SinglePixel
+        );
+    }
+
+    #[test]
+    fn variable_suggestions_preserve_lowercase_found_over_uppercase_ref() {
+        let mut scan_step = MacroStep::default();
+        scan_step.action = MacroAction::ScanVisionOnce;
+        scan_step.vision_found_var = "found".to_string();
+
+        let mut defined = std::collections::HashSet::new();
+        CrosshairApp::collect_defined_vars_from_step(&scan_step, &mut defined);
+        assert!(defined.contains("found"));
+
+        let mut suggestions_pool = vec!["Found".to_string(), "found".to_string(), "foo".to_string()];
+        suggestions_pool.sort(); // simulates ASCII sort putting "Found" before "found"
+
+        let ranked = CrosshairApp::filter_and_rank_variable_suggestions(
+            "foun",
+            &suggestions_pool,
+            Some(&defined),
+            true,
+        );
+        assert_eq!(ranked.first().map(String::as_str), Some("found"));
+        assert!(ranked.contains(&"found".to_string()));
     }
 }
 
