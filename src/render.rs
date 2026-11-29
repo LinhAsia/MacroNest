@@ -428,6 +428,16 @@ mod tests {
         // 200 * 128 + 127 / 255 = 100; 100 * 128 + 127 / 255 = 50; 50 * 128 + 127 / 255 = 25
         assert_eq!(pixels[8..12], [100, 50, 25, 128]);
     }
+
+    #[test]
+    fn inline_svg_text_renders_visible_pixels_with_system_fonts() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="220" height="68" viewBox="0 0 220 68"><text x="110" y="34" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif" font-size="16" fill="#FFFFFF">Hell Ember</text></svg>"##;
+        let rendered = render_svg_image(svg, 220, 68, 1.0, 0.0).expect("render inline svg");
+        assert!(
+            rendered.rgba.chunks_exact(4).any(|px| px[3] > 0),
+            "expected SVG <text> to render non-transparent pixels"
+        );
+    }
 }
 
 pub fn render_svg_image(
@@ -474,15 +484,32 @@ pub fn render_svg_image(
     })
 }
 
+fn svg_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
+    static FONT_DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    FONT_DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        db.set_sans_serif_family("Segoe UI");
+        Arc::new(db)
+    })
+}
+
+fn svg_usvg_options() -> resvg::usvg::Options<'static> {
+    let mut options = resvg::usvg::Options::default();
+    options.font_family = "Segoe UI".to_owned();
+    options.fontdb = Arc::clone(svg_fontdb());
+    options
+}
+
 fn render_svg_code_to_pixmap(code: &str, target_width: u32, target_height: u32) -> Result<Pixmap> {
-    let options = resvg::usvg::Options::default();
+    let options = svg_usvg_options();
     let tree = resvg::usvg::Tree::from_data(code.as_bytes(), &options)
         .context("Invalid SVG inline code")?;
     render_svg_tree_to_pixmap(&tree, target_width, target_height)
 }
 
 fn render_svg_to_pixmap(path: &Path, target_width: u32, target_height: u32) -> Result<Pixmap> {
-    let options = resvg::usvg::Options::default();
+    let options = svg_usvg_options();
     let bytes = fs::read(path).with_context(|| format!("Failed to read SVG {}", path.display()))?;
     let tree = resvg::usvg::Tree::from_data(&bytes, &options)
         .with_context(|| format!("Invalid SVG {}", path.display()))?;

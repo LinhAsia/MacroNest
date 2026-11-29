@@ -43,9 +43,7 @@ use crossbeam_channel::unbounded;
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::{
-    model::{
-        AppState, FocusHighlightDecoration, GeometryObject, GeometryPreset, GeometryShapeKind,
-    },
+    model::{AppState, FocusHighlightDecoration, GeometryObject, GeometryShapeKind},
     overlay::OverlayCommand,
     storage::AppPaths,
     ui::{CrosshairApp, PopupBlobApp, PopupBlobKind},
@@ -144,64 +142,30 @@ fn make_default_geometry_object(preset_id: u32) -> GeometryObject {
 
 fn normalize_geometry_presets(state: &mut AppState) -> bool {
     let mut changed = false;
-    let original_presets = std::mem::take(&mut state.geometry_presets);
-    let mut normalized_presets = Vec::with_capacity(original_presets.len());
-    let mut next_preset_id = original_presets
-        .iter()
-        .map(|preset| preset.id)
-        .max()
-        .unwrap_or(0)
-        .max(state.next_geometry_preset_id.saturating_sub(1))
-        + 1;
 
-    for preset in original_presets {
-        let base_name = preset.name.clone();
-        let mut objects: Vec<GeometryObject> = preset.objects;
-
-        if objects.is_empty() {
+    for preset in &mut state.geometry_presets {
+        if preset.objects.is_empty() {
+            preset.objects.push(make_default_geometry_object(preset.id));
             changed = true;
-            normalized_presets.push(GeometryPreset {
-                id: preset.id,
-                name: base_name,
-                enabled: preset.enabled,
-                collapsed: preset.collapsed,
-                objects: vec![make_default_geometry_object(preset.id)],
-            });
             continue;
         }
 
-        if objects.len() > 1 {
-            changed = true;
-        }
-
-        for (index, mut object) in objects.drain(..).enumerate() {
-            let preset_id = if index == 0 {
-                preset.id
-            } else {
-                let id = next_preset_id;
-                next_preset_id += 1;
-                id
-            };
-            if object.id != preset_id {
-                object.id = preset_id;
+        let mut seen_ids = std::collections::HashSet::with_capacity(preset.objects.len());
+        let mut next_object_id = preset.objects.iter().map(|obj| obj.id).max().unwrap_or(0) + 1;
+        for object in &mut preset.objects {
+            if object.id == 0 || !seen_ids.insert(object.id) {
+                while !seen_ids.insert(next_object_id) {
+                    next_object_id += 1;
+                }
+                object.id = next_object_id;
+                next_object_id += 1;
                 changed = true;
             }
-            let preset_name = if index == 0 {
-                base_name.clone()
-            } else {
-                format!("{base_name} {}", index + 1)
-            };
-            normalized_presets.push(GeometryPreset {
-                id: preset_id,
-                name: preset_name,
-                enabled: preset.enabled,
-                collapsed: preset.collapsed,
-                objects: vec![object],
-            });
         }
     }
 
-    let desired_next_id = normalized_presets
+    let desired_next_id = state
+        .geometry_presets
         .iter()
         .map(|preset| preset.id)
         .max()
@@ -211,7 +175,6 @@ fn normalize_geometry_presets(state: &mut AppState) -> bool {
         state.next_geometry_preset_id = desired_next_id;
         changed = true;
     }
-    state.geometry_presets = normalized_presets;
     changed
 }
 
@@ -615,4 +578,31 @@ fn run_popup_blob(kind: PopupBlobKind) -> Result<()> {
     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::GeometryPreset;
+
+    #[test]
+    fn normalize_geometry_presets_preserves_multiple_objects_in_single_preset() {
+        let mut state = AppState::default();
+        let mut preset = GeometryPreset::new(7);
+        preset.name = "Multi Object".to_owned();
+        preset.objects = vec![
+            GeometryObject::new(1, GeometryShapeKind::Rectangle),
+            GeometryObject::new(1, GeometryShapeKind::Label),
+        ];
+        state.geometry_presets = vec![preset];
+
+        assert!(normalize_geometry_presets(&mut state));
+        assert_eq!(state.geometry_presets.len(), 1);
+        assert_eq!(state.geometry_presets[0].objects.len(), 2);
+        assert_ne!(
+            state.geometry_presets[0].objects[0].id,
+            state.geometry_presets[0].objects[1].id
+        );
+        assert!(!normalize_geometry_presets(&mut state));
+    }
 }

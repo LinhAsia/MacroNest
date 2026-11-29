@@ -159,6 +159,9 @@ impl CrosshairApp {
                         &mut preset.name,
                     );
                     changed |= response.changed();
+                    if preset.objects.len() > 1 {
+                        ui.weak(format!("({})", preset.objects.len()));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let (imp, exp) = Self::render_share_preset_buttons(
                             ui,
@@ -251,12 +254,46 @@ impl CrosshairApp {
                 }
 
                 let preset_id = preset.id;
-                if let Some(object) = preset.object_mut() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(Self::tr_lang(language, "+ Add object", "+ Thêm hình"))
+                        .clicked()
+                    {
+                        let next_obj_id = preset
+                            .objects
+                            .iter()
+                            .map(|object| object.id)
+                            .max()
+                            .unwrap_or(0)
+                            + 1;
+                        preset
+                            .objects
+                            .push(crate::model::GeometryObject::new(
+                                next_obj_id,
+                                GeometryShapeKind::Rectangle,
+                            ));
+                        changed = true;
+                    }
+                    ui.weak(format!(
+                        "{}: {}",
+                        Self::tr_lang(language, "Objects", "Số hình"),
+                        preset.objects.len()
+                    ));
+                });
+
+                let object_count = preset.objects.len();
+                let mut remove_object_id: Option<u32> = None;
+                let card_width = ui.available_width() - 16.0;
+                for obj_idx in 0..object_count {
+                    let object = &mut preset.objects[obj_idx];
                     ui.add_space(6.0);
-                    let card_width = ui.available_width() - 16.0;
                     Frame::group(ui.style()).inner_margin(8).show(ui, |ui| {
                         ui.set_min_width(card_width);
                         ui.horizontal(|ui| {
+                            if object_count > 1 {
+                                ui.weak(format!("#{}", obj_idx + 1));
+                            }
                             let preview_active =
                                 self.geometry_preview_target == Some((preset_id, object.id));
 
@@ -300,6 +337,24 @@ impl CrosshairApp {
                                     next_geometry_preview_spec = Some(object.spec.clone());
                                 }
                             }
+
+                            if object_count > 1 {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if Self::sound_style_remove_button(ui)
+                                            .on_hover_text(Self::tr_lang(
+                                                language,
+                                                "Delete object",
+                                                "Xóa hình này",
+                                            ))
+                                            .clicked()
+                                        {
+                                            remove_object_id = Some(object.id);
+                                        }
+                                    },
+                                );
+                            }
                         });
 
                         ui.add_space(6.0);
@@ -320,6 +375,14 @@ impl CrosshairApp {
                             None,
                         );
                     });
+                }
+
+                if let Some(rm_id) = remove_object_id {
+                    preset.objects.retain(|object| object.id != rm_id);
+                    if self.geometry_preview_target == Some((preset_id, rm_id)) {
+                        clear_preview_target = true;
+                    }
+                    changed = true;
                 }
             });
         }
