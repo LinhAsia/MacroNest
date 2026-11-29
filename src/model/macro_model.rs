@@ -800,6 +800,7 @@ impl MacroStep {
                 | MacroAction::EnablePinPreset
                 | MacroAction::ShowHud
                 | MacroAction::DrawGeometry
+                | MacroAction::ShowGeometryPreset
         );
         if is_timed_action && !self.timed_override {
             return 0;
@@ -1287,6 +1288,19 @@ mod tests {
         assert_eq!(restored.action, MacroAction::ScanVisionOnce);
         assert_eq!(restored.vision_target_window.as_deref(), Some("IdentityV [Left]"));
         assert!(!restored.vision_match_duplicate_window_titles);
+    }
+
+    #[test]
+    fn show_geometry_preset_respects_permanent_and_timed_override() {
+        let mut step = MacroStep::default();
+        step.action = MacroAction::ShowGeometryPreset;
+        assert!(step.duration_is_permanent());
+        assert_eq!(step.get_duration_ms(), 0);
+
+        step.timed_override = true;
+        step.duration_expr = "1500".to_string();
+        assert!(!step.duration_is_permanent());
+        assert_eq!(step.get_duration_ms(), 1500);
     }
 
     #[test]

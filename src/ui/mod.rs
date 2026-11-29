@@ -12979,7 +12979,8 @@ impl CrosshairApp {
                 Err(e) => self.status = format!("Timer import failed: {e}"),
             },
             MacroShareCodeKind::Group => {
-                self.import_macro_group_from_clipboard(None, None);
+                let active_folder = self.resolved_active_macro_folder_view();
+                self.import_macro_group_from_clipboard(active_folder, None);
                 self.state.active_panel = AppPanel::Macros;
             }
             MacroShareCodeKind::Preset => {
