@@ -5953,124 +5953,141 @@ impl CrosshairApp {
         if should_prime_audio_sense_devices {
             self.prime_audio_sense_devices_if_empty();
         }
-        let window_presets = self.state.window_presets.clone();
-        let window_layouts = self.state.window_layouts.clone();
-        if self.sanitize_legacy_macro_ocr_target_texts() {
+        if self.macro_referenced_variables_cache.is_none()
+            && self.sanitize_legacy_macro_ocr_target_texts()
+        {
             self.persist_macro_presets();
         }
-        let timer_names: Vec<String> = self
+        let any_expanded_preset = self
             .state
-            .timer_presets
+            .macro_groups
             .iter()
-            .map(|t| t.name.clone())
-            .collect();
-        let runtime_vars_snapshot = crate::overlay::RUNTIME_VARIABLES.lock().clone();
-        let mut suggestion_names = std::collections::HashSet::new();
-        for name in Self::builtin_variable_suggestions() {
-            suggestion_names.insert(name.to_string());
-        }
-        for (const_name, _) in &self.state.global_constants {
-            if !self.state.disabled_global_constants.contains(const_name) {
-                suggestion_names.insert(const_name.clone());
-            }
-        }
-        for table in &self.state.custom_tables {
-            if table.enabled {
-                for row in &table.rows {
-                    if row.enabled {
-                        let clean_row = row.name.trim().replace(' ', "_");
-                        if !clean_row.is_empty() {
-                            for col in &table.columns {
-                                let clean_col = col.trim().replace(' ', "_");
-                                if !clean_col.is_empty() {
-                                    suggestion_names.insert(format!("{clean_row}_{clean_col}"));
-                                    suggestion_names.insert(format!("{clean_row}.{clean_col}"));
+            .any(|g| !g.collapsed && g.presets.iter().any(|p| !p.collapsed));
+        let (window_presets, window_layouts, timer_names, runtime_vars_snapshot) =
+            if any_expanded_preset {
+                let window_presets = self.state.window_presets.clone();
+                let window_layouts = self.state.window_layouts.clone();
+                let timer_names: Vec<String> = self
+                    .state
+                    .timer_presets
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect();
+                let runtime_vars_snapshot = crate::overlay::RUNTIME_VARIABLES.lock().clone();
+                let mut suggestion_names = std::collections::HashSet::new();
+                for name in Self::builtin_variable_suggestions() {
+                    suggestion_names.insert(name.to_string());
+                }
+                for (const_name, _) in &self.state.global_constants {
+                    if !self.state.disabled_global_constants.contains(const_name) {
+                        suggestion_names.insert(const_name.clone());
+                    }
+                }
+                for table in &self.state.custom_tables {
+                    if table.enabled {
+                        for row in &table.rows {
+                            if row.enabled {
+                                let clean_row = row.name.trim().replace(' ', "_");
+                                if !clean_row.is_empty() {
+                                    for col in &table.columns {
+                                        let clean_col = col.trim().replace(' ', "_");
+                                        if !clean_col.is_empty() {
+                                            suggestion_names
+                                                .insert(format!("{clean_row}_{clean_col}"));
+                                            suggestion_names
+                                                .insert(format!("{clean_row}.{clean_col}"));
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
-        let mut defined_suggestion_names = std::collections::HashSet::new();
-        for (const_name, _) in &self.state.global_constants {
-            if !self.state.disabled_global_constants.contains(const_name) {
-                defined_suggestion_names.insert(const_name.clone());
-            }
-        }
-        for name in self.collect_all_macro_defined_variables() {
-            if !name.contains('.') {
-                suggestion_names.insert(name.clone());
-                defined_suggestion_names.insert(name);
-            }
-        }
-        for name in self.collect_all_macro_referenced_variables() {
-            if !name.contains('.') {
-                suggestion_names.insert(name);
-            }
-        }
-        let mut writable_suggestion_names = std::collections::HashSet::new();
-        {
-            let vars = crate::overlay::RUNTIME_VARIABLES.lock();
-            for name in vars.keys() {
-                if !name.contains('.') {
-                    suggestion_names.insert(name.clone());
-                    defined_suggestion_names.insert(name.clone());
-                    writable_suggestion_names.insert(name.clone());
+                let mut defined_suggestion_names = std::collections::HashSet::new();
+                for (const_name, _) in &self.state.global_constants {
+                    if !self.state.disabled_global_constants.contains(const_name) {
+                        defined_suggestion_names.insert(const_name.clone());
+                    }
                 }
-            }
-        }
-        {
-            let text_vars = crate::overlay::TEXT_VARIABLES.lock();
-            for name in text_vars.keys() {
-                if !name.contains('.') {
-                    suggestion_names.insert(name.clone());
-                    defined_suggestion_names.insert(name.clone());
-                    writable_suggestion_names.insert(name.clone());
+                for name in self.collect_all_macro_defined_variables() {
+                    if !name.contains('.') {
+                        suggestion_names.insert(name.clone());
+                        defined_suggestion_names.insert(name);
+                    }
                 }
-            }
-        }
-        let mut suggestion_names: Vec<String> = suggestion_names.into_iter().collect();
-        suggestion_names.sort();
-        let mut writable_suggestion_names: Vec<String> =
-            writable_suggestion_names.into_iter().collect();
-        writable_suggestion_names.sort();
-        let mut memory_alias_suggestions = self
-            .state
-            .memory_pointer_list
-            .iter()
-            .map(|entry| entry.name.trim())
-            .filter(|name| !name.is_empty())
-            .map(|name| format!("@{name}"))
-            .collect::<Vec<_>>();
-        for entry in &self.state.memory_code_list {
-            let name = entry.name.trim();
-            if !name.is_empty() {
-                memory_alias_suggestions.push(format!("@{name}"));
-            }
-        }
-        memory_alias_suggestions.sort_by_key(|name| name.to_ascii_lowercase());
-        memory_alias_suggestions.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-        ui.memory_mut(|mem| {
-            mem.data.insert_temp(
-                egui::Id::new("macro_variable_suggestion_names"),
-                suggestion_names,
-            );
-            mem.data.insert_temp(
-                egui::Id::new("macro_variable_defined_suggestion_names"),
-                defined_suggestion_names,
-            );
-            mem.data.insert_temp(
-                egui::Id::new("macro_variable_writable_suggestion_names"),
-                writable_suggestion_names,
-            );
-            mem.data.insert_temp(
-                egui::Id::new("macro_memory_alias_suggestion_names"),
-                memory_alias_suggestions,
-            );
-            mem.data
-                .insert_temp(egui::Id::new("macro_variable_suggestion_committed"), false);
-        });
+                for name in self.collect_all_macro_referenced_variables() {
+                    if !name.contains('.') {
+                        suggestion_names.insert(name);
+                    }
+                }
+                let mut writable_suggestion_names = std::collections::HashSet::new();
+                for name in runtime_vars_snapshot.keys() {
+                    if !name.contains('.') {
+                        suggestion_names.insert(name.clone());
+                        defined_suggestion_names.insert(name.clone());
+                        writable_suggestion_names.insert(name.clone());
+                    }
+                }
+                {
+                    let text_vars = crate::overlay::TEXT_VARIABLES.lock();
+                    for name in text_vars.keys() {
+                        if !name.contains('.') {
+                            suggestion_names.insert(name.clone());
+                            defined_suggestion_names.insert(name.clone());
+                            writable_suggestion_names.insert(name.clone());
+                        }
+                    }
+                }
+                let mut suggestion_names: Vec<String> = suggestion_names.into_iter().collect();
+                suggestion_names.sort();
+                let mut writable_suggestion_names: Vec<String> =
+                    writable_suggestion_names.into_iter().collect();
+                writable_suggestion_names.sort();
+                let mut memory_alias_suggestions = self
+                    .state
+                    .memory_pointer_list
+                    .iter()
+                    .map(|entry| entry.name.trim())
+                    .filter(|name| !name.is_empty())
+                    .map(|name| format!("@{name}"))
+                    .collect::<Vec<_>>();
+                for entry in &self.state.memory_code_list {
+                    let name = entry.name.trim();
+                    if !name.is_empty() {
+                        memory_alias_suggestions.push(format!("@{name}"));
+                    }
+                }
+                memory_alias_suggestions.sort_by_key(|name| name.to_ascii_lowercase());
+                memory_alias_suggestions.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+                ui.memory_mut(|mem| {
+                    mem.data.insert_temp(
+                        egui::Id::new("macro_variable_suggestion_names"),
+                        suggestion_names,
+                    );
+                    mem.data.insert_temp(
+                        egui::Id::new("macro_variable_defined_suggestion_names"),
+                        defined_suggestion_names,
+                    );
+                    mem.data.insert_temp(
+                        egui::Id::new("macro_variable_writable_suggestion_names"),
+                        writable_suggestion_names,
+                    );
+                    mem.data.insert_temp(
+                        egui::Id::new("macro_memory_alias_suggestion_names"),
+                        memory_alias_suggestions,
+                    );
+                    mem.data
+                        .insert_temp(egui::Id::new("macro_variable_suggestion_committed"), false);
+                });
+                (window_presets, window_layouts, timer_names, runtime_vars_snapshot)
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::HashMap::new(),
+                )
+            };
         let any_popup_open = ui
             .memory(|mem| mem.data.get_temp::<bool>(egui::Id::new("any_popup_open")))
             .unwrap_or(false);
@@ -7269,52 +7286,94 @@ impl CrosshairApp {
         let mut pending_ocr_step_capture: Option<(u32, u32, usize)> = None;
         let mut pending_ocr_download = false;
         let mut deferred_paste_groups_after: Option<u32> = None;
-        let command_presets_snapshot = self.state.command_presets.clone();
         let macro_group_virtualization_margin = 480.0;
-        let all_presets: Vec<(u32, String)> = self.state.macro_groups.iter().flat_map(|g| &g.presets).map(|p| (p.id, Self::format_macro_trigger_ui(language, p))).collect();
-        let all_groups: Vec<(u32, String, Vec<(u32, String)>)> = self.state.macro_groups.iter().map(|g| {
-            let presets: Vec<(u32, String)> = g.presets.iter().map(|p| (p.id, Self::format_macro_trigger_ui(language, p))).collect();
-            (g.id, g.name.clone(), presets)
-        }).collect();
-        let all_trigger_macro_warnings: Vec<(u32, bool)> = self.state.macro_groups
-            .iter()
-            .flat_map(|g| g.presets.iter())
-            .map(|preset| {
-                let has_infinite_loop = self.state.macro_infinite_loop_warning_enabled
-                    && preset.enabled
-                    && preset.steps.iter().any(|s| {
-                        s.action == MacroAction::LoopStart && s.is_infinite_loop()
-                    });
-                let has_vision_leak = preset.enabled
-                    && Self::vision_search_needs_explicit_stop(preset)
-                    && preset.steps.iter().any(|s| {
-                        s.action == MacroAction::StartVisionSearch && s.enabled
-                    })
-                    && !preset
-                        .steps
+        let (
+            command_presets_snapshot,
+            all_presets,
+            all_groups,
+            all_trigger_macro_warnings,
+            geometry_preset_options,
+            esp_preset_options,
+            audio_sense_preset_options,
+        ) = if any_expanded_preset {
+            let command_presets_snapshot = self.state.command_presets.clone();
+            let all_presets: Vec<(u32, String)> = Vec::new();
+            let all_groups: Vec<(u32, String, Vec<(u32, String)>)> = self
+                .state
+                .macro_groups
+                .iter()
+                .map(|g| {
+                    let presets: Vec<(u32, String)> = g
+                        .presets
                         .iter()
-                        .any(|s| s.action == MacroAction::StopVision && s.enabled);
-                (preset.id, has_infinite_loop || has_vision_leak)
-            })
-            .collect();
-        let geometry_preset_options: Vec<(u32, String)> = self
-            .state
-            .geometry_presets
-            .iter()
-            .map(|preset| (preset.id, preset.name.clone()))
-            .collect();
-        let esp_preset_options: Vec<(u32, String)> = self
-            .state
-            .esp_presets
-            .iter()
-            .map(|preset| (preset.id, preset.name.clone()))
-            .collect();
-        let audio_sense_preset_options: Vec<(u32, String)> = self
-            .state
-            .audio_sense_presets
-            .iter()
-            .map(|preset| (preset.id, preset.name.clone()))
-            .collect();
+                        .map(|p| (p.id, Self::format_macro_trigger_ui(language, p)))
+                        .collect();
+                    (g.id, g.name.clone(), presets)
+                })
+                .collect();
+            let all_trigger_macro_warnings: Vec<(u32, bool)> = self
+                .state
+                .macro_groups
+                .iter()
+                .flat_map(|g| g.presets.iter())
+                .map(|preset| {
+                    let has_infinite_loop = self.state.macro_infinite_loop_warning_enabled
+                        && preset.enabled
+                        && preset
+                            .steps
+                            .iter()
+                            .any(|s| s.action == MacroAction::LoopStart && s.is_infinite_loop());
+                    let has_vision_leak = preset.enabled
+                        && Self::vision_search_needs_explicit_stop(preset)
+                        && preset
+                            .steps
+                            .iter()
+                            .any(|s| s.action == MacroAction::StartVisionSearch && s.enabled)
+                        && !preset
+                            .steps
+                            .iter()
+                            .any(|s| s.action == MacroAction::StopVision && s.enabled);
+                    (preset.id, has_infinite_loop || has_vision_leak)
+                })
+                .collect();
+            let geometry_preset_options: Vec<(u32, String)> = self
+                .state
+                .geometry_presets
+                .iter()
+                .map(|preset| (preset.id, preset.name.clone()))
+                .collect();
+            let esp_preset_options: Vec<(u32, String)> = self
+                .state
+                .esp_presets
+                .iter()
+                .map(|preset| (preset.id, preset.name.clone()))
+                .collect();
+            let audio_sense_preset_options: Vec<(u32, String)> = self
+                .state
+                .audio_sense_presets
+                .iter()
+                .map(|preset| (preset.id, preset.name.clone()))
+                .collect();
+            (
+                command_presets_snapshot,
+                all_presets,
+                all_groups,
+                all_trigger_macro_warnings,
+                geometry_preset_options,
+                esp_preset_options,
+                audio_sense_preset_options,
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
         let visible_folder_ids: Vec<u32> = render_items
             .iter()
             .filter_map(|item| match item {
@@ -7651,10 +7710,14 @@ impl CrosshairApp {
                     let group_top = ui.cursor().min.y;
                     if group_is_collapsed
                         && !group_is_being_dragged
+                        && !should_scroll_to_group
+                        && search_query.is_empty()
                         && let Some(cached_height) = cached_group_height
                     {
-                        let visible_bottom = viewport.bottom() + macro_group_virtualization_margin;
-                        if group_top > visible_bottom && !should_scroll_to_group {
+                        let clip_rect = ui.clip_rect();
+                        let visible_top = clip_rect.top() - macro_group_virtualization_margin;
+                        let visible_bottom = clip_rect.bottom() + macro_group_virtualization_margin;
+                        if group_top > visible_bottom || group_top + cached_height < visible_top {
                             ui.add_space(cached_height);
                             if dragged_visible_group_pos.is_some() {
                                 Self::advance_compact_preview_index(
@@ -7720,16 +7783,27 @@ impl CrosshairApp {
                     continue;
                 }
                 {
+                    let group_has_expanded_preset = !group_is_collapsed
+                        && self.state.macro_groups[group_index]
+                            .presets
+                            .iter()
+                            .any(|preset| !preset.collapsed);
                     // Pre-compute group list for TriggerMacroPreset (avoids borrow conflict)
                     let current_folder_id = self.state.macro_groups[group_index].folder_id;
-                    let all_groups_for_trigger: Vec<(u32, String, Vec<(u32, String)>)> = self.state.macro_groups
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, g)| g.folder_id == current_folder_id && !g.presets.is_empty())
-                        .map(|(idx, _)| {
-                            all_groups[idx].clone()
-                        })
-                        .collect();
+                    let all_groups_for_trigger: Vec<(u32, String, Vec<(u32, String)>)> =
+                        if group_has_expanded_preset && !all_groups.is_empty() {
+                            self.state
+                                .macro_groups
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, g)| {
+                                    g.folder_id == current_folder_id && !g.presets.is_empty()
+                                })
+                                .filter_map(|(idx, _)| all_groups.get(idx).cloned())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     let mut geometry_manual_color = self.vision_manual_color;
                     let mut geometry_manual_color_hex = self.vision_manual_color_hex.clone();
                     let mut request_geometry_screen_color_pick = false;
@@ -7737,7 +7811,11 @@ impl CrosshairApp {
                     let mut pending_vision_step_capture: Option<(u32, crate::ui::VisionCaptureMode)> = None;
                     let mut open_groq_api_settings_requested = false;
                     let is_ocr_download_running = self.ocr_download_job.is_some();
-                    let hud_presets_snapshot = self.state.hud_presets.clone();
+                    let hud_presets_snapshot = if group_has_expanded_preset {
+                        self.state.hud_presets.clone()
+                    } else {
+                        Vec::new()
+                    };
                     let group = &mut self.state.macro_groups[group_index];
                     let folder_enabled = true;
                     let group_scroll_rect_top = ui.cursor().min.y;
@@ -18892,7 +18970,12 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
         list
     }
 
-    pub(crate) fn collect_all_macro_defined_variables(&self) -> std::collections::HashSet<String> {
+    pub(crate) fn collect_all_macro_defined_variables(
+        &mut self,
+    ) -> std::collections::HashSet<String> {
+        if let Some(cached) = self.macro_defined_variables_cache.as_ref() {
+            return cached.clone();
+        }
         let mut vars = std::collections::HashSet::new();
         for group in &self.state.macro_groups {
             for preset in &group.presets {
@@ -18907,6 +18990,7 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                 }
             }
         }
+        self.macro_defined_variables_cache = Some(vars.clone());
         vars
     }
 

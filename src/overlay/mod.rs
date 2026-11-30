@@ -1794,6 +1794,11 @@ mod windows_overlay {
         std::sync::atomic::AtomicU64::new(seed ^ 0x9E37_79B9_7F4A_7C15)
     });
     static SEARCH_AREA_OVERLAY_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+    static LAST_SETVAR_OVERLAY_REFRESH_TICK: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
+    #[cfg(all(windows, not(test)))]
+    static LAST_FG_TITLE_REFRESH_TICK: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(0);
     static SCREEN_DRAW_OVERLAY_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
     static VISION_CAPTURE_MOUSE_MOVE_PENDING: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -30775,40 +30780,7 @@ mod windows_overlay {
 
                 MacroAction::IfEnd => {}
 
-                MacroAction::SetVariable => {
-                    let target_var = step.if_variable_name.trim().to_string();
-                    if !target_var.is_empty() {
-                        match step.set_variable_source {
-                            crate::model::SetVariableSource::Expression => {
-                                smart_set_variable_from_expression(&target_var, &step.key);
-                            }
-                            _ => {
-                                let value = match step.set_variable_source {
-                                    crate::model::SetVariableSource::TimeHour => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().hour() as i32
-                                    }
-                                    crate::model::SetVariableSource::TimeMinute => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().minute() as i32
-                                    }
-                                    crate::model::SetVariableSource::TimeSecond => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().second() as i32
-                                    }
-                                    crate::model::SetVariableSource::TimeMillisecond => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().nanosecond() as i32 / 1_000_000
-                                    }
-                                    _ => 0,
-                                };
-                                set_variable_value(&target_var, value as f64);
-                                TEXT_VARIABLES.lock().remove(&target_var);
-                            }
-                        }
-                        send_overlay_command(OverlayCommand::RefreshSearchAreaOverlay);
-                    }
-                }
+                MacroAction::SetVariable => execute_set_variable_step(step),
 
                 MacroAction::SetDataTable => execute_set_data_table_step(step),
 
@@ -31659,40 +31631,7 @@ mod windows_overlay {
 
                 MacroAction::IfEnd => {}
 
-                MacroAction::SetVariable => {
-                    let target_var = step.if_variable_name.trim().to_string();
-                    if !target_var.is_empty() {
-                        match step.set_variable_source {
-                            crate::model::SetVariableSource::Expression => {
-                                smart_set_variable_from_expression(&target_var, &step.key);
-                            }
-                            _ => {
-                                let value = match step.set_variable_source {
-                                    crate::model::SetVariableSource::TimeHour => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().hour() as i32
-                                    }
-                                    crate::model::SetVariableSource::TimeMinute => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().minute() as i32
-                                    }
-                                    crate::model::SetVariableSource::TimeSecond => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().second() as i32
-                                    }
-                                    crate::model::SetVariableSource::TimeMillisecond => {
-                                        use chrono::Timelike;
-                                        chrono::Local::now().nanosecond() as i32 / 1_000_000
-                                    }
-                                    _ => 0,
-                                };
-                                set_variable_value(&target_var, value as f64);
-                                TEXT_VARIABLES.lock().remove(&target_var);
-                            }
-                        }
-                        send_overlay_command(OverlayCommand::RefreshSearchAreaOverlay);
-                    }
-                }
+                MacroAction::SetVariable => execute_set_variable_step(step),
 
                 MacroAction::SetDataTable => execute_set_data_table_step(step),
 
@@ -32285,15 +32224,82 @@ mod windows_overlay {
         }
     }
 
+    fn refresh_search_area_overlay_if_active_throttled() {
+        if SEARCH_AREA_OVERLAY_REFRESH_PENDING.load(Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(windows)]
+        let now_tick = unsafe { GetTickCount() };
+        #[cfg(not(windows))]
+        let now_tick = 0u32;
+        let prev = LAST_SETVAR_OVERLAY_REFRESH_TICK.load(Ordering::Relaxed);
+        if now_tick.wrapping_sub(prev) < 16 {
+            return;
+        }
+        let has_active_overlay = HOOK_STATE.try_lock().is_some_and(|hook_state| {
+            !hook_state.active_geometry_steps.is_empty()
+                || !hook_state.active_geometry_preset_ids.is_empty()
+                || hook_state.preview_geometry_spec.is_some()
+                || !hook_state.vision_capture_preview_regions.is_empty()
+                || hook_state
+                    .vision_presets
+                    .iter()
+                    .any(|preset| preset.show_search_region_overlay)
+        });
+        LAST_SETVAR_OVERLAY_REFRESH_TICK.store(now_tick, Ordering::Relaxed);
+        if has_active_overlay {
+            send_overlay_command(OverlayCommand::RefreshSearchAreaOverlay);
+        }
+    }
+
+    fn execute_set_variable_step(step: &MacroStep) {
+        let target_var = step.if_variable_name.trim();
+        if target_var.is_empty() {
+            return;
+        }
+        match step.set_variable_source {
+            crate::model::SetVariableSource::Expression => {
+                smart_set_variable_from_expression(target_var, &step.key);
+            }
+            _ => {
+                let value = match step.set_variable_source {
+                    crate::model::SetVariableSource::TimeHour => {
+                        use chrono::Timelike;
+                        chrono::Local::now().hour() as i32
+                    }
+                    crate::model::SetVariableSource::TimeMinute => {
+                        use chrono::Timelike;
+                        chrono::Local::now().minute() as i32
+                    }
+                    crate::model::SetVariableSource::TimeSecond => {
+                        use chrono::Timelike;
+                        chrono::Local::now().second() as i32
+                    }
+                    crate::model::SetVariableSource::TimeMillisecond => {
+                        use chrono::Timelike;
+                        chrono::Local::now().nanosecond() as i32 / 1_000_000
+                    }
+                    _ => 0,
+                };
+                set_variable_value(target_var, value as f64);
+                TEXT_VARIABLES.lock().remove(target_var);
+            }
+        }
+        refresh_search_area_overlay_if_active_throttled();
+    }
+
     fn cooperative_zero_delay_loop_yield(delay_ms: u64, last_yield: &mut Instant) {
         if delay_ms == 0 {
-            if last_yield.elapsed() >= Duration::from_millis(5) {
-                // ponytail: yield 1ms every 5ms to keep execution fast without starving OS scheduler or game threads
-                thread::sleep(Duration::from_millis(1));
-                *last_yield = Instant::now();
-            } else {
-                std::thread::yield_now();
+            #[cfg(windows)]
+            {
+                static INIT_1MS_TIMER: std::sync::Once = std::sync::Once::new();
+                INIT_1MS_TIMER.call_once(|| unsafe {
+                    let _ = timeBeginPeriod(1);
+                });
             }
+            // Sleep 1ms instead of busy-spinning yield_now() for 5ms so 0ms monitor loops stay ~1000 Hz without saturating a core.
+            thread::sleep(Duration::from_millis(1));
+            *last_yield = Instant::now();
         }
     }
 
@@ -40759,9 +40765,24 @@ mod windows_overlay {
             let current_cached = FOREGROUND_WINDOW_HWND.load(Ordering::Relaxed);
             if normalized.0 as isize != current_cached {
                 update_foreground_window(normalized);
+                LAST_FG_TITLE_REFRESH_TICK.store(GetTickCount(), Ordering::Relaxed);
+                return FOREGROUND_WINDOW_TITLE
+                    .lock()
+                    .clone()
+                    .map(|t| (normalized, t));
             }
+            let now_tick = GetTickCount();
+            let last_tick = LAST_FG_TITLE_REFRESH_TICK.load(Ordering::Relaxed);
+            if now_tick.wrapping_sub(last_tick) < 250 {
+                if let Some(cached_title) = FOREGROUND_WINDOW_TITLE.lock().clone() {
+                    return Some((normalized, cached_title));
+                }
+            }
+            LAST_FG_TITLE_REFRESH_TICK.store(now_tick, Ordering::Relaxed);
             let mut title = crate::window_list::window_title(normalized);
-            if title.is_none() && normalized.0 as isize == current_cached {
+            if let Some(ref fresh) = title {
+                *FOREGROUND_WINDOW_TITLE.lock() = Some(fresh.clone());
+            } else {
                 title = FOREGROUND_WINDOW_TITLE.lock().clone();
             }
             return title.map(|t| (normalized, t));

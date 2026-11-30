@@ -970,6 +970,7 @@ pub struct CrosshairApp {
     macro_step_export_feedback_until: Option<Instant>,
     macro_step_export_feedback_target: Option<(u32, usize)>,
     macro_share_clipboard_kind: MacroShareCodeKind,
+    macro_share_clipboard_seq: Option<u32>,
     macro_share_clipboard_checked_at: Option<Instant>,
     vision_manual_color: RgbaColor,
     vision_manual_color_hex: String,
@@ -1000,6 +1001,7 @@ pub struct CrosshairApp {
     memory_panel: memory_panel::MemoryPanelState,
 
     macro_referenced_variables_cache: Option<Vec<String>>,
+    macro_defined_variables_cache: Option<std::collections::HashSet<String>>,
     variable_inspector_open: bool,
     variable_inspector_tab: usize,
     custom_table_copy_feedback_target: Option<u32>,
@@ -1357,6 +1359,7 @@ impl CrosshairApp {
             macro_step_export_feedback_until: None,
             macro_step_export_feedback_target: None,
             macro_share_clipboard_kind: MacroShareCodeKind::None,
+            macro_share_clipboard_seq: None,
             macro_share_clipboard_checked_at: None,
             vision_manual_color: RgbaColor {
                 r: 0,
@@ -1390,6 +1393,7 @@ impl CrosshairApp {
             macro_step_inline_feedback: HashMap::new(),
             memory_panel,
             macro_referenced_variables_cache: None,
+            macro_defined_variables_cache: None,
 
             variable_inspector_open: false,
             variable_inspector_tab: 0,
@@ -12432,12 +12436,26 @@ impl CrosshairApp {
             return;
         }
 
+        #[cfg(windows)]
+        let clipboard_seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        #[cfg(not(windows))]
+        let clipboard_seq = 0u32;
+
+        if !force
+            && clipboard_seq != 0
+            && self.macro_share_clipboard_seq == Some(clipboard_seq)
+        {
+            self.macro_share_clipboard_checked_at = Some(Instant::now());
+            return;
+        }
+
         let kind = Clipboard::new()
             .ok()
             .and_then(|mut clipboard| clipboard.get_text().ok())
             .map(|text| Self::macro_share_code_kind_from_text(&text))
             .unwrap_or(MacroShareCodeKind::None);
 
+        self.macro_share_clipboard_seq = (clipboard_seq != 0).then_some(clipboard_seq);
         self.macro_share_clipboard_kind = kind;
         self.macro_share_clipboard_checked_at = Some(Instant::now());
     }
@@ -18319,9 +18337,7 @@ impl eframe::App for CrosshairApp {
             ctx.request_repaint();
         }
         self.refresh_macro_share_clipboard_kind(false);
-        if self.show_share_buttons
-            || self.macro_share_clipboard_kind != MacroShareCodeKind::None
-        {
+        if self.show_share_buttons {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -19954,6 +19970,18 @@ impl eframe::App for CrosshairApp {
             return;
         }
 
+        let window_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+        let top_corner_radius = if window_maximized {
+            egui::CornerRadius::ZERO
+        } else {
+            egui::CornerRadius {
+                nw: 16,
+                ne: 16,
+                se: 0,
+                sw: 0,
+            }
+        };
+
         egui::TopBottomPanel::top("top")
             .frame(
                 Frame::new()
@@ -19970,16 +19998,11 @@ impl eframe::App for CrosshairApp {
                             Color32::from_rgb(210, 219, 230)
                         },
                     ))
-                    .corner_radius(egui::CornerRadius {
-                        nw: 16,
-                        ne: 16,
-                        se: 0,
-                        sw: 0,
-                    })
+                    .corner_radius(top_corner_radius)
                     .inner_margin(egui::Margin::symmetric(4, 4)),
             )
             .show(ctx, |ui| {
-                let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                let maximized = window_maximized;
                 let show_icon_tooltips = true;
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 34.0),
@@ -20561,7 +20584,7 @@ impl eframe::App for CrosshairApp {
                 });
             });
 
-        if !self.vision_capture_active {
+        if !self.vision_capture_active && !window_maximized {
             self.render_custom_window_resize_handles(ctx);
             self.render_custom_window_border(ctx);
         }
@@ -20590,16 +20613,22 @@ impl eframe::App for CrosshairApp {
             }
         }
 
+        let central_corner_radius = if window_maximized {
+            egui::CornerRadius::ZERO
+        } else {
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                se: 16,
+                sw: 16,
+            }
+        };
+
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(ctx.style().visuals.panel_fill)
-                    .corner_radius(egui::CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        se: 16,
-                        sw: 16,
-                    })
+                    .corner_radius(central_corner_radius)
                     .inner_margin(egui::Margin {
                         left: ctx.style().spacing.window_margin.left,
                         right: ctx.style().spacing.window_margin.right,

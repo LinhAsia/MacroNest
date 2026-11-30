@@ -847,6 +847,7 @@ impl CrosshairApp {
 
     pub(crate) fn invalidate_macro_variable_cache(&mut self) {
         self.macro_referenced_variables_cache = None;
+        self.macro_defined_variables_cache = None;
     }
 
     pub(crate) fn schedule_open_windows_refresh(&mut self, status: Option<String>) {
