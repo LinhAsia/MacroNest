@@ -283,6 +283,7 @@ fn run_adb_command(adb: &Path, args: &[&str]) -> Result<String, String> {
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     cmd.args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -402,6 +403,9 @@ pub fn parse_android_ps(output: &str) -> Vec<AndroidProcess> {
 
 /// Fetches running processes from the Android device.
 pub fn list_android_processes(adb: &Path, target: &str) -> Result<Vec<AndroidProcess>, String> {
+    #[cfg(windows)]
+    let out = crate::android_perf_watch::adb_shell_fast(adb, target, "ps -A || ps")?;
+    #[cfg(not(windows))]
     let out = run_adb_command(adb, &["-s", target, "shell", "ps -A || ps"])?;
     Ok(parse_android_ps(&out))
 }
@@ -660,27 +664,22 @@ pub fn get_android_process_maps(
     target: &str,
     pid: u32,
 ) -> Result<(Vec<AndroidMemoryModule>, Vec<AndroidMemoryRegion>), String> {
-    let commands = [
-        format!("su -c 'cat /proc/{pid}/maps'"),
-        format!("su 0 cat /proc/{pid}/maps"),
-        format!("cat /proc/{pid}/maps"),
-    ];
+    let single_cmd = format!(
+        "if [ \"$(id -u)\" = \"0\" ]; then cat /proc/{pid}/maps; else su -c 'cat /proc/{pid}/maps' 2>/dev/null || su 0 cat /proc/{pid}/maps 2>/dev/null || cat /proc/{pid}/maps; fi"
+    );
+    #[cfg(windows)]
+    let fast_out = crate::android_perf_watch::adb_shell_fast(adb, target, &single_cmd);
+    #[cfg(not(windows))]
+    let fast_out = run_adb_command(adb, &["-s", target, "shell", &single_cmd]);
 
     let mut last_err = String::new();
-    for cmd in &commands {
-        if let Ok(out) = run_adb_command(adb, &["-s", target, "shell", cmd]) {
-            let trimmed = out.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.contains("Permission denied") {
-                last_err = trimmed.to_string();
-                continue;
-            }
-            if trimmed.contains("not found") && !trimmed.contains("r-xp") && !trimmed.contains("rw-p") {
-                continue;
-            }
-
+    if let Ok(out) = fast_out {
+        let trimmed = out.trim();
+        if trimmed.contains("Permission denied") {
+            last_err = trimmed.to_string();
+        } else if !trimmed.is_empty()
+            && !(trimmed.contains("not found") && !trimmed.contains("r-xp") && !trimmed.contains("rw-p"))
+        {
             let modules = parse_android_maps(trimmed);
             let all_regions = parse_all_android_regions(trimmed);
             if !modules.is_empty() || !all_regions.is_empty() {

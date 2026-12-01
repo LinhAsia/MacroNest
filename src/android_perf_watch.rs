@@ -102,6 +102,7 @@ fn adb_run(adb: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new(adb);
     cmd.creation_flags(CREATE_NO_WINDOW)
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let out = cmd.output().map_err(|e| format!("adb failed: {e}"))?;
@@ -111,6 +112,123 @@ fn adb_run(adb: &Path, args: &[&str]) -> Result<String, String> {
         s = err.to_string();
     }
     Ok(s)
+}
+
+struct PersistentAdbShell {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    rx: mpsc::Receiver<String>,
+    next_seq: u64,
+}
+
+impl PersistentAdbShell {
+    fn spawn(adb: &Path, target: &str) -> Option<Self> {
+        let mut child = Command::new(adb)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-s", target, "shell"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut shell = Self {
+            child,
+            stdin,
+            rx,
+            next_seq: 1,
+        };
+        // Verify root once per persistent shell; non-root falls back to su wrapper.
+        let id_out = shell.exec("id -u", Duration::from_secs(2)).ok()?;
+        if id_out.trim() != "0" {
+            let _ = shell.child.kill();
+            let _ = shell.child.wait();
+            return None;
+        }
+        Some(shell)
+    }
+
+    fn exec(&mut self, cmd: &str, timeout: Duration) -> Result<String, String> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let marker = format!("__MN_DONE_{seq}__");
+        let payload = format!("{cmd}\necho\necho {marker}\n");
+        self.stdin
+            .write_all(payload.as_bytes())
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("adb shell write failed: {e}"))?;
+
+        let deadline = std::time::Instant::now() + timeout;
+        let mut out = String::new();
+        loop {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or_else(|| "adb shell timed out".to_string())?;
+            let line = self
+                .rx
+                .recv_timeout(rem)
+                .map_err(|_| "adb shell read failed".to_string())?;
+            if line.trim() == marker {
+                return Ok(out);
+            }
+            out.push_str(&line);
+        }
+    }
+}
+
+impl Drop for PersistentAdbShell {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static ADB_SHELL_SESSIONS: OnceLock<Mutex<HashMap<String, PersistentAdbShell>>> = OnceLock::new();
+static ROOTED_TARGETS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn shell_sessions() -> &'static Mutex<HashMap<String, PersistentAdbShell>> {
+    ADB_SHELL_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn rooted_targets() -> &'static Mutex<std::collections::HashSet<String>> {
+    ROOTED_TARGETS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Runs `shell_cmd` as root on `target`, reusing a persistent `adb shell` session when adbd is root.
+pub fn adb_shell_fast(adb: &Path, target: &str, shell_cmd: &str) -> Result<String, String> {
+    {
+        let mut sessions = shell_sessions().lock();
+        if !sessions.contains_key(target) {
+            ensure_adb_root_cached(adb, target);
+            if let Some(shell) = PersistentAdbShell::spawn(adb, target) {
+                sessions.insert(target.to_string(), shell);
+            }
+        }
+        if let Some(shell) = sessions.get_mut(target) {
+            if let Ok(out) = shell.exec(shell_cmd, Duration::from_secs(3)) {
+                return Ok(out);
+            }
+            sessions.remove(target);
+        }
+    }
+    adb_shell_root(adb, target, shell_cmd)
 }
 
 fn adb_shell_root(adb: &Path, target: &str, shell_cmd: &str) -> Result<String, String> {
@@ -133,10 +251,18 @@ fn spawn_adb_root(adb: &Path, target: &str, shell_cmd: &str) -> Result<Child, St
     cmd.spawn().map_err(|e| format!("Failed to spawn adb mn_watch: {e}"))
 }
 
+fn ensure_adb_root_cached(adb: &Path, target: &str) {
+    if rooted_targets().lock().contains(target) {
+        return;
+    }
+    ensure_adb_root(adb, target);
+}
+
 pub fn ensure_adb_root(adb: &Path, target: &str) {
     let is_root = adb_run(adb, &["-s", target, "shell", "id -u"])
         .is_ok_and(|s| s.trim() == "0");
     if is_root {
+        rooted_targets().lock().insert(target.to_string());
         return;
     }
     let _ = adb_run(adb, &["-s", target, "root"]);
@@ -145,6 +271,7 @@ pub fn ensure_adb_root(adb: &Path, target: &str) {
         if adb_run(adb, &["-s", target, "shell", "id -u"])
             .is_ok_and(|s| s.trim() == "0")
         {
+            rooted_targets().lock().insert(target.to_string());
             break;
         }
         thread::sleep(Duration::from_millis(200));
@@ -155,11 +282,11 @@ pub fn ensure_mn_watch_deployed(adb: &Path, target: &str) -> Result<String, Stri
     if deployed_targets().lock().contains(target) {
         return Ok(REMOTE_MN_WATCH.to_string());
     }
-    ensure_adb_root(adb, target);
+    ensure_adb_root_cached(adb, target);
     let size_cmd = format!(
         "stat -c %s {REMOTE_MN_WATCH} 2>/dev/null || wc -c < {REMOTE_MN_WATCH} 2>/dev/null || echo 0"
     );
-    let remote_sz = adb_run(adb, &["-s", target, "shell", &size_cmd])
+    let remote_sz = adb_shell_fast(adb, target, &size_cmd)
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
@@ -251,7 +378,7 @@ pub fn read_guest_memory_batch(
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let out = match adb_shell_root(adb_path, adb_target, &cmd) {
+    let out = match adb_shell_fast(adb_path, adb_target, &cmd) {
         Ok(o) => o,
         Err(_) => {
             deployed_targets().lock().remove(adb_target);
@@ -293,7 +420,7 @@ pub fn read_guest_memory_bytes(
     }
     ensure_mn_watch_deployed(adb_path, adb_target).ok()?;
     let cmd = format!("{REMOTE_MN_WATCH} read {android_pid} 0x{gva:x} {len}");
-    let out = match adb_shell_root(adb_path, adb_target, &cmd) {
+    let out = match adb_shell_fast(adb_path, adb_target, &cmd) {
         Ok(o) => o,
         Err(_) => {
             deployed_targets().lock().remove(adb_target);

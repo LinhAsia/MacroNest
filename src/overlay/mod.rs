@@ -331,9 +331,9 @@ mod windows_overlay {
     pub(crate) fn take_memory_trigger_events() -> Vec<HotkeyBinding> {
         std::mem::take(&mut *MEMORY_TRIGGER_EVENTS.lock())
     }
-    static STOP_REQUESTED_MACRO_PRESETS: Lazy<Mutex<HashSet<u32>>> =
+    pub(super) static STOP_REQUESTED_MACRO_PRESETS: Lazy<Mutex<HashSet<u32>>> =
         Lazy::new(|| Mutex::new(HashSet::new()));
-    static FORCE_STOP_REQUESTED_MACRO_PRESETS: Lazy<Mutex<HashSet<u32>>> =
+    pub(super) static FORCE_STOP_REQUESTED_MACRO_PRESETS: Lazy<Mutex<HashSet<u32>>> =
         Lazy::new(|| Mutex::new(HashSet::new()));
     static HUD_DISPLAY: Lazy<Mutex<Option<HudDisplayState>>> =
         Lazy::new(|| Mutex::new(None));
@@ -2978,7 +2978,7 @@ mod windows_overlay {
         pending_tray_toggle: Option<bool>,
         tray_double_click_suppress_next_up: bool,
         active_crosshair_profile_name: Option<String>,
-        stop_ignore_keys: HashMap<u32, String>,
+        pub(super) stop_ignore_keys: HashMap<u32, String>,
         press_trigger_suppression: HashMap<String, usize>,
         pending_window_focus_trigger: Option<isize>,
         pending_window_focus_stable_polls: u8,
@@ -25789,6 +25789,26 @@ mod windows_overlay {
         }
     }
 
+    pub(super) struct MacroPresetRunCleanupGuard {
+        pub(super) preset_id: u32,
+        pub(super) hotkey_id: i32,
+        pub(super) full_cleanup: bool,
+    }
+
+    impl Drop for MacroPresetRunCleanupGuard {
+        fn drop(&mut self) {
+            if self.full_cleanup {
+                hide_toolbox_for_owner(self.preset_id);
+                HOOK_STATE.lock().stop_ignore_keys.remove(&self.preset_id);
+            }
+            STOP_REQUESTED_MACRO_PRESETS.lock().remove(&self.preset_id);
+            FORCE_STOP_REQUESTED_MACRO_PRESETS
+                .lock()
+                .remove(&self.preset_id);
+            SUPPRESSED_MACRO_HOTKEYS.lock().remove(&self.hotkey_id);
+        }
+    }
+
     fn play_macro_preset(
         hotkey_id: i32,
         preset: MacroPreset,
@@ -25805,6 +25825,11 @@ mod windows_overlay {
             .stop_ignore_keys
             .insert(preset.id, trigger_key);
         thread::spawn(move || {
+            let _cleanup_guard = MacroPresetRunCleanupGuard {
+                preset_id: preset.id,
+                hotkey_id,
+                full_cleanup: true,
+            };
             MACRO_TARGETED_WINDOWS.with(|set| set.borrow_mut().clear());
             let cleanup_steps = collect_macro_release_steps(&preset.steps);
             let mut press_locked_keys: Vec<String> = Vec::new();
@@ -25834,12 +25859,6 @@ mod windows_overlay {
             }
 
             cleanup_press_macro_locks(&press_locked_keys, &press_locked_mouse_masks);
-
-            hide_toolbox_for_owner(preset.id);
-            HOOK_STATE.lock().stop_ignore_keys.remove(&preset.id);
-            STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset.id);
-            FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset.id);
-            SUPPRESSED_MACRO_HOTKEYS.lock().remove(&hotkey_id);
         });
         Ok(())
     }
@@ -34497,13 +34516,24 @@ mod windows_overlay {
         let adb_path = ctx
             .adb_path
             .or_else(crate::android_bridge::find_adb_executable)?;
-        let target = if !ctx.selected_target.is_empty() {
-            ctx.selected_target
+        let (target, needs_connect) = if !ctx.selected_target.is_empty() {
+            (ctx.selected_target, false)
         } else {
-            let emus = crate::android_bridge::probe_running_emulators();
-            emus.first()?.target.clone()
+            let devices = crate::android_bridge::adb_list_devices(&adb_path).unwrap_or_default();
+            if let Some(online) = devices
+                .iter()
+                .find(|d| d.starts_with("127.0.0.1:"))
+                .or_else(|| devices.first())
+            {
+                (online.clone(), false)
+            } else {
+                let emus = crate::android_bridge::probe_running_emulators();
+                (emus.first()?.target.clone(), true)
+            }
         };
-        let _ = crate::android_bridge::adb_connect(&adb_path, &target);
+        if needs_connect {
+            let _ = crate::android_bridge::adb_connect(&adb_path, &target);
+        }
         crate::android_perf_watch::ensure_adb_root(&adb_path, &target);
         let procs = crate::android_bridge::list_android_processes(&adb_path, &target).ok()?;
         let android_pid = procs
@@ -34639,7 +34669,7 @@ mod windows_overlay {
     }
 
     #[derive(Clone, Copy)]
-    struct CachedLuaHop {
+    pub(super) struct CachedLuaHop {
         addr: usize,
         len: usize,
         expected_ktt: u8,
@@ -34649,7 +34679,7 @@ mod windows_overlay {
     }
 
     #[derive(Clone)]
-    enum CachedLuaLeaf {
+    pub(super) enum CachedLuaLeaf {
         Node {
             addr: usize,
             expected_ktt: u8,
@@ -34666,14 +34696,16 @@ mod windows_overlay {
     }
 
     #[derive(Clone)]
-    struct CachedLuaPath {
-        hops: Vec<CachedLuaHop>,
-        leaf: CachedLuaLeaf,
+    pub(super) struct CachedLuaPath {
+        pub(super) hops: Vec<CachedLuaHop>,
+        pub(super) leaf: CachedLuaLeaf,
     }
 
     static ANDROID_LUA_ROOT_CACHE: Lazy<Mutex<HashMap<(u32, String), CachedLuaRoot>>> =
         Lazy::new(|| Mutex::new(HashMap::new()));
-    static ANDROID_LUA_PATH_CACHE: Lazy<Mutex<HashMap<(u32, String), CachedLuaPath>>> =
+    pub(super) static ANDROID_LUA_PATH_CACHE: Lazy<Mutex<HashMap<(u32, String), CachedLuaPath>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+    static ANDROID_MODULE_BASE_CACHE: Lazy<Mutex<HashMap<(u32, String), usize>>> =
         Lazy::new(|| Mutex::new(HashMap::new()));
 
     fn decode_lua_tvalue_number(tt: u8, val: u64) -> Option<f64> {
@@ -34877,16 +34909,19 @@ mod windows_overlay {
             && ctx_before.selected_pid.is_some()
             && ctx_before.adb_path.is_some()
             && !ctx_before.selected_target.is_empty();
-        let (android_pid, adb_path, adb_target, bridge_delta) = if have_ctx {
+        let (android_pid, adb_path, adb_target, bridge_delta, pre_resolved_ptr_addr) = if have_ctx {
             (
                 ctx_before.selected_pid?,
                 ctx_before.adb_path?,
                 ctx_before.selected_target,
                 ctx_before.delta,
+                None,
             )
         } else {
-            resolve_android_memory_target(pid, ptr_target, ptr_target)?;
-            ensure_android_bridge_context_for_macro(host_pid, false)?
+            let (_, ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
+            let (apid, apath, atarget, delta) =
+                ensure_android_bridge_context_for_macro(host_pid, false)?;
+            (apid, apath, atarget, delta, Some(ptr_addr))
         };
         let active_pid = ANDROID_BRIDGE_CONTEXT
             .lock()
@@ -34897,7 +34932,8 @@ mod windows_overlay {
             active_pid,
             format!("{ptr_target}|{}", path_segs.join(".")),
         );
-        if let Some(cached) = ANDROID_LUA_PATH_CACHE.lock().get(&path_cache_key).cloned() {
+        let cached_path = { ANDROID_LUA_PATH_CACHE.lock().get(&path_cache_key).cloned() };
+        if let Some(cached) = cached_path {
             match try_read_cached_lua_path(
                 host_pid,
                 bridge_delta,
@@ -34930,12 +34966,19 @@ mod windows_overlay {
         };
 
         let root_cache_key = (active_pid, ptr_target.to_string());
-        let root = if let Some(&cached_root) = ANDROID_LUA_ROOT_CACHE.lock().get(&root_cache_key) {
+        let cached_root = { ANDROID_LUA_ROOT_CACHE.lock().get(&root_cache_key).copied() };
+        let root = if let Some(cached_root) = cached_root {
             cached_root
         } else {
-            let (_, lua_state_ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
+            let lua_state_ptr_addr = match pre_resolved_ptr_addr {
+                Some(addr) => addr,
+                None => resolve_android_memory_target(pid, ptr_target, ptr_target)?.1,
+            };
             let lua_state = read_u64(lua_state_ptr_addr)?;
             if lua_state < 0x10000 {
+                ANDROID_MODULE_BASE_CACHE
+                    .lock()
+                    .retain(|(p, _), _| *p != active_pid);
                 return None;
             }
             let l_g = read_u64(lua_state + 0x18)?;
@@ -35085,10 +35128,22 @@ mod windows_overlay {
             let nsize = 1usize << lsizenode;
             let kb = seg.as_bytes();
             let mut idx = (lua54_short_hash(kb, seed) as usize) & (nsize - 1);
+            // Small hash tables (<= 16 nodes = 384B) fit in a single mn_watch read.
+            let whole_nodes = if nsize <= 16 {
+                read_mem(node_ptr, nsize * 24)
+            } else {
+                None
+            };
             let mut matched = None;
             for _ in 0..32 {
                 let node_addr = node_ptr + idx * 24;
-                let nb = read_mem(node_addr, 24)?;
+                let fetched;
+                let nb: &[u8] = if let Some(ref all) = whole_nodes {
+                    &all[idx * 24..(idx + 1) * 24]
+                } else {
+                    fetched = read_mem(node_addr, 24)?;
+                    &fetched
+                };
                 let val = u64::from_le_bytes(nb[0..8].try_into().ok()?);
                 let vtt = nb[8];
                 let ktt = nb[9];
@@ -35170,22 +35225,68 @@ mod windows_overlay {
         if mod_name.is_empty() {
             return None;
         }
+        let mod_key = mod_name.to_ascii_lowercase();
+        let cached_base = {
+            ANDROID_MODULE_BASE_CACHE
+                .lock()
+                .get(&(android_pid, mod_key.clone()))
+                .copied()
+        };
+        if let Some(base) = cached_base {
+            return Some(base.saturating_add(offset));
+        }
+
         let find_in_pid = |p: u32| -> Option<usize> {
             let mods = crate::android_bridge::get_android_memory_maps(adb_path, adb_target, p).ok()?;
-            mods.iter()
+            let base = mods
+                .iter()
                 .find(|m| m.name.eq_ignore_ascii_case(mod_name))
-                .map(|m| m.base_address.saturating_add(offset))
+                .map(|m| m.base_address)?;
+            ANDROID_MODULE_BASE_CACHE
+                .lock()
+                .insert((p, mod_key.clone()), base);
+            Some(base.saturating_add(offset))
         };
         if let Some(addr) = find_in_pid(android_pid) {
             return Some(addr);
         }
-        // Fallback: if initial user app didn't load this .so (e.g. background helper sorted first),
-        // check remaining user apps and update ANDROID_BRIDGE_CONTEXT to the owning game PID.
+
+        // Fallback: find the owning user-app PID in a single shell scan instead of N map fetches.
         let procs = crate::android_bridge::list_android_processes(adb_path, adb_target).ok()?;
-        for proc in procs.into_iter().filter(|p| p.is_user_app && p.pid != android_pid) {
-            if let Some(addr) = find_in_pid(proc.pid) {
+        let candidate_pids: Vec<u32> = procs
+            .into_iter()
+            .filter(|p| p.is_user_app && p.pid != android_pid)
+            .map(|p| p.pid)
+            .collect();
+        if candidate_pids.is_empty() {
+            return None;
+        }
+        let safe_mod: String = mod_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        if !safe_mod.is_empty() {
+            let pid_list = candidate_pids
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let find_cmd = format!(
+                "for p in {pid_list}; do grep -qiF '{safe_mod}' /proc/$p/maps 2>/dev/null && {{ echo $p; break; }}; done"
+            );
+            if let Ok(found) = crate::android_perf_watch::adb_shell_fast(adb_path, adb_target, &find_cmd)
+                && let Ok(owner_pid) = found.trim().parse::<u32>()
+                && let Some(addr) = find_in_pid(owner_pid)
+            {
                 let mut ctx = ANDROID_BRIDGE_CONTEXT.lock();
-                ctx.selected_pid = Some(proc.pid);
+                ctx.selected_pid = Some(owner_pid);
+                return Some(addr);
+            }
+        }
+        for p in candidate_pids {
+            if let Some(addr) = find_in_pid(p) {
+                let mut ctx = ANDROID_BRIDGE_CONTEXT.lock();
+                ctx.selected_pid = Some(p);
                 return Some(addr);
             }
         }
@@ -43305,6 +43406,11 @@ mod windows_overlay {
             STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset.id);
             FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset.id);
             thread::spawn(move || {
+                let _cleanup_guard = MacroPresetRunCleanupGuard {
+                    preset_id: preset.id,
+                    hotkey_id,
+                    full_cleanup: false,
+                };
                 MACRO_TARGETED_WINDOWS.with(|set| set.borrow_mut().clear());
                 let cleanup_steps = collect_macro_release_steps(&preset.steps);
                 let mut press_locked_keys: Vec<String> = Vec::new();
@@ -43333,9 +43439,6 @@ mod windows_overlay {
                     let _ = send_key_event(&step);
                 }
                 cleanup_press_macro_locks(&press_locked_keys, &press_locked_mouse_masks);
-                STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset.id);
-                FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset.id);
-                SUPPRESSED_MACRO_HOTKEYS.lock().remove(&hotkey_id);
             });
         }
     }
@@ -44330,6 +44433,72 @@ mod tests {
             super::windows_overlay::lua54_short_hash(b"BattleEngine", 0xc51d1fb4),
             0xd03523df
         );
+    }
+
+    #[test]
+    fn macro_preset_run_cleanup_guard_clears_state_on_panic() {
+        use super::windows_overlay::{
+            FORCE_STOP_REQUESTED_MACRO_PRESETS, HOOK_STATE, MacroPresetRunCleanupGuard,
+            STOP_REQUESTED_MACRO_PRESETS, SUPPRESSED_MACRO_HOTKEYS,
+        };
+        let preset_id = 987_654u32;
+        let hotkey_id = 198_765i32;
+        SUPPRESSED_MACRO_HOTKEYS.lock().insert(hotkey_id);
+        STOP_REQUESTED_MACRO_PRESETS.lock().insert(preset_id);
+        FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().insert(preset_id);
+        HOOK_STATE
+            .lock()
+            .stop_ignore_keys
+            .insert(preset_id, "K".to_string());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = MacroPresetRunCleanupGuard {
+                preset_id,
+                hotkey_id,
+                full_cleanup: true,
+            };
+            panic!("simulated panic in macro step");
+        });
+        assert!(panicked.is_err());
+        assert!(!SUPPRESSED_MACRO_HOTKEYS.lock().contains(&hotkey_id));
+        assert!(!STOP_REQUESTED_MACRO_PRESETS.lock().contains(&preset_id));
+        assert!(!FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().contains(&preset_id));
+        assert!(!HOOK_STATE.lock().stop_ignore_keys.contains_key(&preset_id));
+    }
+
+    #[test]
+    fn android_lua_path_cache_invalidation_does_not_deadlock() {
+        use super::windows_overlay::{
+            ANDROID_LUA_PATH_CACHE, CachedLuaLeaf, CachedLuaPath,
+        };
+        let key = (999_999u32, "test::deadlock".to_string());
+        ANDROID_LUA_PATH_CACHE.lock().insert(
+            key.clone(),
+            CachedLuaPath {
+                hops: Vec::new(),
+                leaf: CachedLuaLeaf::ArrayLen {
+                    table_addr: 0x1000,
+                    alimit: 8,
+                    arr_ptr: 0x2000,
+                },
+            },
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let k2 = key.clone();
+        std::thread::spawn(move || {
+            let cached_path = { ANDROID_LUA_PATH_CACHE.lock().get(&k2).cloned() };
+            if cached_path.is_some() {
+                ANDROID_LUA_PATH_CACHE.lock().remove(&k2);
+            }
+            let _ = tx.send(true);
+        });
+
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(true)
+        );
+        assert!(!ANDROID_LUA_PATH_CACHE.lock().contains_key(&key));
     }
 }
 
