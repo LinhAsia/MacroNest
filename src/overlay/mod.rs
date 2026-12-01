@@ -1718,7 +1718,7 @@ mod windows_overlay {
         let patches = ACTIVE_MEMORY_PATCHES.lock().remove(&preset_id);
         if let Some(patches) = patches {
             for (pid, address, orig_bytes) in patches {
-                let _ = crate::process_memory::write_code_bytes(pid, address, &orig_bytes);
+                write_macro_memory_bytes(pid, address, &orig_bytes);
             }
         }
         let sessions = ACTIVE_AA_SESSIONS.lock().remove(&preset_id);
@@ -33832,6 +33832,18 @@ mod windows_overlay {
             )
             .map(|address| (pid, address));
         }
+        if let Some((module, offset)) = parse_android_module_offset(clean) {
+            let (android_pid, adb_path, adb_target, _) =
+                ensure_android_bridge_context_for_macro(pid.unwrap_or(0), true)?;
+            let addr = resolve_android_module_gva_opt(
+                &adb_path,
+                &adb_target,
+                android_pid,
+                module,
+                offset,
+            )?;
+            return Some((0, addr));
+        }
         let pid = pid?;
         if let Some(open) = text.rfind('[')
             && let Some(close_rel) = text[open + 1..].find(']')
@@ -34513,6 +34525,58 @@ mod windows_overlay {
         Some((android_pid, adb_path, target, ctx.delta))
     }
 
+    pub(crate) fn parse_android_module_offset(clean: &str) -> Option<(&str, usize)> {
+        if clean.len() <= 9 || !clean[..9].eq_ignore_ascii_case("android::") {
+            return None;
+        }
+        let (module, rest) = clean.split_once('+')?;
+        let module = module.trim();
+        let off_str = rest.trim();
+        let hex = off_str
+            .strip_prefix("0x")
+            .or_else(|| off_str.strip_prefix("0X"))
+            .unwrap_or(off_str);
+        let offset = usize::from_str_radix(hex, 16).ok()?;
+        Some((module, offset))
+    }
+
+    fn resolve_android_module_gva_opt(
+        adb_path: &std::path::Path,
+        adb_target: &str,
+        android_pid: u32,
+        module: &str,
+        offset: usize,
+    ) -> Option<usize> {
+        let mod_name = module
+            .trim()
+            .strip_prefix("Android::")
+            .or_else(|| module.trim().strip_prefix("android::"))?
+            .trim();
+        if mod_name.is_empty() {
+            return None;
+        }
+        let find_in_pid = |p: u32| -> Option<usize> {
+            let mods = crate::android_bridge::get_android_memory_maps(adb_path, adb_target, p).ok()?;
+            mods.iter()
+                .find(|m| m.name.eq_ignore_ascii_case(mod_name))
+                .map(|m| m.base_address.saturating_add(offset))
+        };
+        if let Some(addr) = find_in_pid(android_pid) {
+            return Some(addr);
+        }
+        // Fallback: if initial user app didn't load this .so (e.g. background helper sorted first),
+        // check remaining user apps and update ANDROID_BRIDGE_CONTEXT to the owning game PID.
+        let procs = crate::android_bridge::list_android_processes(adb_path, adb_target).ok()?;
+        for proc in procs.into_iter().filter(|p| p.is_user_app && p.pid != android_pid) {
+            if let Some(addr) = find_in_pid(proc.pid) {
+                let mut ctx = ANDROID_BRIDGE_CONTEXT.lock();
+                ctx.selected_pid = Some(proc.pid);
+                return Some(addr);
+            }
+        }
+        None
+    }
+
     fn resolve_android_module_gva(
         adb_path: &std::path::Path,
         adb_target: &str,
@@ -34520,21 +34584,8 @@ mod windows_overlay {
         module: &str,
         offset: usize,
     ) -> usize {
-        if let Some(mod_name) = module
-            .trim()
-            .strip_prefix("Android::")
-            .or_else(|| module.trim().strip_prefix("android::"))
-        {
-            if let Ok(mods) = crate::android_bridge::get_android_memory_maps(adb_path, adb_target, android_pid) {
-                if let Some(m) = mods
-                    .iter()
-                    .find(|m| m.name.eq_ignore_ascii_case(mod_name.trim()))
-                {
-                    return m.base_address.saturating_add(offset);
-                }
-            }
-        }
-        offset
+        resolve_android_module_gva_opt(adb_path, adb_target, android_pid, module, offset)
+            .unwrap_or(offset)
     }
 
     pub(crate) fn resolve_instruction_target(pid: u32, key: &str) -> Option<ResolvedInstructionTarget> {
@@ -40258,7 +40309,7 @@ mod windows_overlay {
         let remaining_patches = std::mem::take(&mut *ACTIVE_MEMORY_PATCHES.lock());
         for (_preset_id, patches) in remaining_patches {
             for (pid, address, orig_bytes) in patches {
-                let _ = crate::process_memory::write_code_bytes(pid, address, &orig_bytes);
+                write_macro_memory_bytes(pid, address, &orig_bytes);
             }
         }
         let remaining_sessions = std::mem::take(&mut *ACTIVE_AA_SESSIONS.lock());
@@ -43619,6 +43670,22 @@ mod tests {
         // One-way routing rejects clicks from target 2
         assert_eq!(
             compute_bidirectional_targets(2, Some(1), &[2, 3], &[], false),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_android_module_offset_handles_prefix_and_hex() {
+        assert_eq!(
+            super::windows_overlay::parse_android_module_offset("Android::libunity.so+0x126B80C"),
+            Some(("Android::libunity.so", 0x126B80C))
+        );
+        assert_eq!(
+            super::windows_overlay::parse_android_module_offset("android::libil2cpp.so + 3029004"),
+            Some(("android::libil2cpp.so", 0x3029004))
+        );
+        assert_eq!(
+            super::windows_overlay::parse_android_module_offset("neox_engine.dll+0x10"),
             None
         );
     }
