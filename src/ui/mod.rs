@@ -1425,6 +1425,7 @@ impl CrosshairApp {
         }
         app.startup_state_persist_pending = pending_startup_persist;
         crate::overlay::RUNTIME_VARIABLES.lock().clear();
+        crate::overlay::SCREEN_COORD_VARIABLES.lock().clear();
         crate::overlay::TEXT_VARIABLES.lock().clear();
         for (name, val) in &app.state.global_constants {
             if !app.state.disabled_global_constants.contains(name) {

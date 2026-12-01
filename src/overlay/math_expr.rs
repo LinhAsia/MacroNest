@@ -5,8 +5,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    CUSTOM_TABLES_STORE, RANDOM_STATE, RUNTIME_VARIABLES, TEXT_VARIABLES, current_mouse_speed,
-    current_system_volume_percent,
+    CUSTOM_TABLES_STORE, RANDOM_STATE, RUNTIME_VARIABLES, SCREEN_COORD_VARIABLES, TEXT_VARIABLES,
+    current_mouse_speed, current_system_volume_percent,
 };
 use crate::window_list::window_title;
 
@@ -813,14 +813,29 @@ pub(crate) fn set_text_variable_value(target_var: &str, value: &str) {
     }
 
     RUNTIME_VARIABLES.lock().remove(&target_name);
+    SCREEN_COORD_VARIABLES.lock().remove(&target_name);
     let mut vars = TEXT_VARIABLES.lock();
     vars.insert(target_name, value.to_string());
 }
 
 pub(crate) fn set_variable_value(target_var: &str, value: f64) {
+    set_variable_value_inner(target_var, value, false);
+}
+
+pub(crate) fn set_screen_coord_variable_value(target_var: &str, value: f64) {
+    set_variable_value_inner(target_var, value, true);
+}
+
+fn set_variable_value_inner(target_var: &str, value: f64, is_screen_coord: bool) {
     let target_name = resolve_variable_name(target_var);
     if target_name.is_empty() || is_builtin_property_name(&target_name) {
         return;
+    }
+
+    if is_screen_coord {
+        SCREEN_COORD_VARIABLES.lock().insert(target_name.clone());
+    } else {
+        SCREEN_COORD_VARIABLES.lock().remove(&target_name);
     }
 
     {
@@ -838,6 +853,67 @@ pub(crate) fn set_variable_value(target_var: &str, value: f64) {
     }
 
     TEXT_VARIABLES.lock().remove(&target_name);
+}
+
+pub(crate) fn expr_explicitly_converts_screen_to_client(x_expr: &str, y_expr: &str) -> bool {
+    let has_manual_offset = |expr: &str| {
+        if !expr.contains('-') {
+            return false;
+        }
+        let lower = expr.to_ascii_lowercase();
+        lower.contains("window.") || lower.contains("client")
+    };
+    has_manual_offset(x_expr) || has_manual_offset(y_expr)
+}
+
+pub(crate) fn expr_references_screen_coord_var(
+    expr: &str,
+    screen_vars: &std::collections::HashSet<String>,
+) -> bool {
+    let mut chars = expr.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '{' {
+            continue;
+        }
+        let mut inner = String::new();
+        let mut closed = false;
+        while let Some(&next_c) = chars.peek() {
+            chars.next();
+            if next_c == '}' {
+                closed = true;
+                break;
+            }
+            inner.push(next_c);
+        }
+        if !closed {
+            break;
+        }
+        for token in inner.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '.') {
+            if token.is_empty() || token.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "mouse.x"
+                    | "mouse.y"
+                    | "window.x"
+                    | "window.y"
+                    | "window.left"
+                    | "window.top"
+                    | "window.right"
+                    | "window.bottom"
+                    | "window.centerx"
+                    | "window.centery"
+                    | "window.cx"
+                    | "window.cy"
+            ) || screen_vars.contains(token)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn smart_set_variable_from_expression(target_var: &str, expr_raw: &str) {
@@ -885,16 +961,20 @@ pub(crate) fn smart_set_variable_from_expression(target_var: &str, expr_raw: &st
             RUNTIME_VARIABLES.lock().remove(target_trimmed);
         }
     } else {
+        let keep_screen_coord = expr_references_screen_coord_var(
+            expr_trimmed,
+            &SCREEN_COORD_VARIABLES.lock(),
+        ) && !expr_explicitly_converts_screen_to_client(expr_trimmed, "");
         let interpolated = interpolate_variables(expr_trimmed);
         if let Ok(val) = interpolated.parse::<f64>() {
-            set_variable_value(target_trimmed, val);
+            set_variable_value_inner(target_trimmed, val, keep_screen_coord);
             TEXT_VARIABLES.lock().remove(target_trimmed);
         } else if let Some(text_val) = evaluate_text_function_expression(&interpolated) {
             set_text_variable_value(target_trimmed, &text_val);
             RUNTIME_VARIABLES.lock().remove(target_trimmed);
         } else if looks_like_math_expression_text(&interpolated) {
             let val = evaluate_math_expression_f64(&interpolated);
-            set_variable_value(target_trimmed, val);
+            set_variable_value_inner(target_trimmed, val, keep_screen_coord);
             TEXT_VARIABLES.lock().remove(target_trimmed);
         } else {
             set_text_variable_value(target_trimmed, &interpolated);

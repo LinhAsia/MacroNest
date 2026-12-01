@@ -14,8 +14,8 @@ use opencv::{
 
 use super::{
     HOOK_STATE, UiCommand, find_preset_by_spec,
-    send_mouse_left_click_backend, set_text_variable_value, set_variable_value,
-    settle_image_search_mouse_move,
+    send_mouse_left_click_backend, set_screen_coord_variable_value, set_text_variable_value,
+    set_variable_value, settle_image_search_mouse_move,
 };
 use crate::model::{RgbaColor, VisionExtremesVars, VisionMoveAxisLock, VisionPreset};
 use crate::window_list;
@@ -1490,44 +1490,28 @@ pub(crate) fn run_vision_once_with_options(
         let move_status_suffix =
             move_axis_lock_status_suffix(move_cursor, axis_lock, move_target.0, move_target.1);
 
-        if let Some(var_x) = pos_var_x.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_x, target_x as f64);
-        }
-
-        if let Some(var_y) = pos_var_y.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_y, target_y as f64);
+        for (opt_var, val) in [(pos_var_x, target_x), (pos_var_y, target_y)] {
+            if let Some(var_name) = opt_var.map(str::trim).filter(|s| !s.is_empty()) {
+                set_screen_coord_variable_value(var_name, val as f64);
+            }
         }
         if let Some(vars) = extremes_vars {
-            if let Some((lx, ly)) = extremes.leftmost {
-                if let Some(var_x) = vars.left_x.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_x.trim(), (screen.screen_x + lx + step_offset_x) as f64);
-                }
-                if let Some(var_y) = vars.left_y.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_y.trim(), (screen.screen_y + ly + step_offset_y) as f64);
-                }
-            }
-            if let Some((rx, ry)) = extremes.rightmost {
-                if let Some(var_x) = vars.right_x.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_x.trim(), (screen.screen_x + rx + step_offset_x) as f64);
-                }
-                if let Some(var_y) = vars.right_y.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_y.trim(), (screen.screen_y + ry + step_offset_y) as f64);
-                }
-            }
-            if let Some((tx, ty)) = extremes.topmost {
-                if let Some(var_x) = vars.top_x.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_x.trim(), (screen.screen_x + tx + step_offset_x) as f64);
-                }
-                if let Some(var_y) = vars.top_y.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_y.trim(), (screen.screen_y + ty + step_offset_y) as f64);
-                }
-            }
-            if let Some((bx, by)) = extremes.bottommost {
-                if let Some(var_x) = vars.bottom_x.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_x.trim(), (screen.screen_x + bx + step_offset_x) as f64);
-                }
-                if let Some(var_y) = vars.bottom_y.filter(|s| !s.trim().is_empty()) {
-                    set_variable_value(var_y.trim(), (screen.screen_y + by + step_offset_y) as f64);
+            let pairs = [
+                (extremes.leftmost, vars.left_x, vars.left_y),
+                (extremes.rightmost, vars.right_x, vars.right_y),
+                (extremes.topmost, vars.top_x, vars.top_y),
+                (extremes.bottommost, vars.bottom_x, vars.bottom_y),
+            ];
+            for (point, vx, vy) in pairs {
+                if let Some((px, py)) = point {
+                    for (opt_var, val) in [
+                        (vx, screen.screen_x + px + step_offset_x),
+                        (vy, screen.screen_y + py + step_offset_y),
+                    ] {
+                        if let Some(var_name) = opt_var.map(str::trim).filter(|s| !s.is_empty()) {
+                            set_screen_coord_variable_value(var_name, val as f64);
+                        }
+                    }
                 }
             }
         }
@@ -1741,12 +1725,10 @@ pub(crate) fn run_vision_once_with_options(
         });
     }
 
-    if let Some(var_x) = pos_var_x.filter(|s| !s.trim().is_empty()) {
-        set_variable_value(var_x, target_x as f64);
-    }
-
-    if let Some(var_y) = pos_var_y.filter(|s| !s.trim().is_empty()) {
-        set_variable_value(var_y, target_y as f64);
+    for (opt_var, val) in [(pos_var_x, target_x), (pos_var_y, target_y)] {
+        if let Some(var_name) = opt_var.map(str::trim).filter(|s| !s.is_empty()) {
+            set_screen_coord_variable_value(var_name, val as f64);
+        }
     }
     if let Some(vars) = extremes_vars {
         let left_x_val = screen.screen_x + hit.x + step_offset_x;
@@ -1757,32 +1739,19 @@ pub(crate) fn run_vision_once_with_options(
         let bottom_y_val = screen.screen_y + hit.y + hit.height + step_offset_y;
         let mid_y_val = screen.screen_y + hit.y + (hit.height / 2) + step_offset_y;
 
-        if let Some(var_x) = vars.left_x.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_x.trim(), left_x_val as f64);
-        }
-        if let Some(var_y) = vars.left_y.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_y.trim(), mid_y_val as f64);
-        }
-
-        if let Some(var_x) = vars.right_x.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_x.trim(), right_x_val as f64);
-        }
-        if let Some(var_y) = vars.right_y.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_y.trim(), mid_y_val as f64);
-        }
-
-        if let Some(var_x) = vars.top_x.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_x.trim(), mid_x_val as f64);
-        }
-        if let Some(var_y) = vars.top_y.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_y.trim(), top_y_val as f64);
-        }
-
-        if let Some(var_x) = vars.bottom_x.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_x.trim(), mid_x_val as f64);
-        }
-        if let Some(var_y) = vars.bottom_y.filter(|s| !s.trim().is_empty()) {
-            set_variable_value(var_y.trim(), bottom_y_val as f64);
+        for (opt_var, val) in [
+            (vars.left_x, left_x_val),
+            (vars.left_y, mid_y_val),
+            (vars.right_x, right_x_val),
+            (vars.right_y, mid_y_val),
+            (vars.top_x, mid_x_val),
+            (vars.top_y, top_y_val),
+            (vars.bottom_x, mid_x_val),
+            (vars.bottom_y, bottom_y_val),
+        ] {
+            if let Some(var_name) = opt_var.map(str::trim).filter(|s| !s.is_empty()) {
+                set_screen_coord_variable_value(var_name, val as f64);
+            }
         }
     }
     set_found_var(true);

@@ -597,6 +597,7 @@ impl CrosshairApp {
         self.panel_warmup_frames_remaining = 1;
         self.warmed_panels.clear();
         crate::overlay::RUNTIME_VARIABLES.lock().clear();
+        crate::overlay::SCREEN_COORD_VARIABLES.lock().clear();
         crate::overlay::TEXT_VARIABLES.lock().clear();
         for (name, val) in &self.state.global_constants {
             if !self.state.disabled_global_constants.contains(name) {

@@ -2031,6 +2031,8 @@ mod windows_overlay {
         Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
     pub static TEXT_VARIABLES: Lazy<Mutex<std::collections::HashMap<String, String>>> =
         Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+    pub static SCREEN_COORD_VARIABLES: Lazy<Mutex<std::collections::HashSet<String>>> =
+        Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
     pub static REGISTERED_TABLE_VARIABLES: Lazy<Mutex<std::collections::HashSet<String>>> =
         Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
     pub static CUSTOM_TABLES_STORE: Lazy<Mutex<Vec<crate::model::CustomTable>>> =
@@ -34997,11 +34999,11 @@ mod windows_overlay {
                         let pos_x_var = step.ocr_pos_var_x.trim();
                         let pos_y_var = step.ocr_pos_var_y.trim();
                         if !pos_x_var.is_empty() {
-                            set_variable_value(pos_x_var, abs_x as f64);
+                            set_screen_coord_variable_value(pos_x_var, abs_x as f64);
                         }
 
                         if !pos_y_var.is_empty() {
-                            set_variable_value(pos_y_var, abs_y as f64);
+                            set_screen_coord_variable_value(pos_y_var, abs_y as f64);
                         }
                     }
                 } else {
@@ -36273,6 +36275,115 @@ mod windows_overlay {
             RUNTIME_VARIABLES.lock().clear();
             FOREGROUND_WINDOW_HWND.store(0, Ordering::Relaxed);
             *FOREGROUND_WINDOW_TITLE.lock() = None;
+        }
+
+        #[test]
+        fn test_background_click_variable_resolution_and_screen_coords() {
+            use crate::model::{MacroAction, MacroStep};
+
+            let _guard = TEST_MUTEX.lock().unwrap();
+            RUNTIME_VARIABLES.lock().clear();
+            SCREEN_COORD_VARIABLES.lock().clear();
+            TEXT_VARIABLES.lock().clear();
+
+            set_screen_coord_variable_value("x", 769.0);
+            set_screen_coord_variable_value("y", 448.0);
+
+            let mut step = MacroStep {
+                action: MacroAction::BackgroundClick,
+                x_expr: "{x}".to_owned(),
+                y_expr: "{y}".to_owned(),
+                background_client_coords: true,
+                ..Default::default()
+            };
+            assert_eq!(step.get_x(), 769);
+            assert_eq!(step.get_y(), 448);
+
+            {
+                let screen_vars = SCREEN_COORD_VARIABLES.lock();
+                assert!(!should_use_background_client_coords(
+                    step.background_client_coords,
+                    &step.x_expr,
+                    &step.y_expr,
+                    true,
+                    true,
+                    &screen_vars,
+                ));
+                assert!(!should_use_background_client_coords(
+                    true,
+                    "{x + 12}",
+                    "{y - 4}",
+                    true,
+                    true,
+                    &screen_vars,
+                ));
+                assert!(!should_use_background_client_coords(
+                    true,
+                    "{Mouse.x}",
+                    "{Mouse.y}",
+                    true,
+                    true,
+                    &screen_vars,
+                ));
+                assert!(should_use_background_client_coords(
+                    true,
+                    "{x} - {Window.left}",
+                    "{y} - {Window.top}",
+                    true,
+                    true,
+                    &screen_vars,
+                ));
+                assert!(should_use_background_client_coords(
+                    true,
+                    "120",
+                    "240",
+                    true,
+                    true,
+                    &screen_vars,
+                ));
+            }
+
+            // Derived SetVariable keeps screen-coord tracking; plain numeric overwrite clears it.
+            smart_set_variable_from_expression("derived_x", "{x} + 10");
+            assert!(SCREEN_COORD_VARIABLES.lock().contains("derived_x"));
+            set_variable_value("x", 120.0);
+            set_variable_value("y", 240.0);
+            assert!(!SCREEN_COORD_VARIABLES.lock().contains("x"));
+            assert!(!SCREEN_COORD_VARIABLES.lock().contains("y"));
+            {
+                let screen_vars = SCREEN_COORD_VARIABLES.lock();
+                assert!(should_use_background_client_coords(
+                    true,
+                    &step.x_expr,
+                    &step.y_expr,
+                    true,
+                    true,
+                    &screen_vars,
+                ));
+                // Bounds fallback still rescues untagged screen coordinates that overshoot via ClientToScreen.
+                assert!(!should_use_background_client_coords(
+                    true,
+                    &step.x_expr,
+                    &step.y_expr,
+                    false,
+                    true,
+                    &screen_vars,
+                ));
+            }
+
+            step.background_client_coords = false;
+            assert!(!should_use_background_client_coords(
+                step.background_client_coords,
+                "120",
+                "240",
+                true,
+                true,
+                &SCREEN_COORD_VARIABLES.lock(),
+            ));
+
+            RUNTIME_VARIABLES.lock().clear();
+            SCREEN_COORD_VARIABLES.lock().clear();
+            TEXT_VARIABLES.lock().clear();
         }
 
         #[test]
@@ -37694,6 +37805,78 @@ mod windows_overlay {
     static LAST_BG_MOUSE_POS: Lazy<Mutex<HashMap<isize, (i32, i32)>>> =
         Lazy::new(|| Mutex::new(HashMap::new()));
 
+    #[inline]
+    fn point_in_win_rect(pt: POINT, rect: RECT) -> bool {
+        pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+    }
+
+    fn should_use_background_client_coords(
+        background_client_coords: bool,
+        x_expr: &str,
+        y_expr: &str,
+        client_pt_in_window: bool,
+        raw_pt_in_window: bool,
+        screen_vars: &std::collections::HashSet<String>,
+    ) -> bool {
+        if !background_client_coords {
+            return false;
+        }
+        if expr_explicitly_converts_screen_to_client(x_expr, y_expr) {
+            return true;
+        }
+        if expr_references_screen_coord_var(x_expr, screen_vars)
+            || expr_references_screen_coord_var(y_expr, screen_vars)
+        {
+            return false;
+        }
+        let has_var_expr = x_expr.contains('{') || y_expr.contains('{');
+        if has_var_expr && !client_pt_in_window && raw_pt_in_window {
+            return false;
+        }
+        true
+    }
+
+    unsafe fn resolve_background_mouse_target(hwnd: HWND, step: &MacroStep) -> (HWND, POINT) {
+        let x = step.get_x();
+        let y = step.get_y();
+        let raw_pt = POINT { x, y };
+
+        let use_client = if step.background_client_coords {
+            let mut client_screen_pt = raw_pt;
+            let _ = ClientToScreen(hwnd, &mut client_screen_pt);
+            let mut win_rect = RECT::default();
+            let has_rect = GetWindowRect(hwnd, &mut win_rect).is_ok();
+            let client_in_win = has_rect && point_in_win_rect(client_screen_pt, win_rect);
+            let raw_in_win = has_rect && point_in_win_rect(raw_pt, win_rect);
+            let screen_vars = SCREEN_COORD_VARIABLES.lock();
+            should_use_background_client_coords(
+                step.background_client_coords,
+                &step.x_expr,
+                &step.y_expr,
+                client_in_win,
+                raw_in_win,
+                &screen_vars,
+            )
+        } else {
+            false
+        };
+
+        let mut screen_pt = raw_pt;
+        if use_client {
+            let _ = ClientToScreen(hwnd, &mut screen_pt);
+        }
+
+        let target = if step.background_find_child {
+            deepest_child_at_screen_point(hwnd, screen_pt)
+        } else {
+            hwnd
+        };
+
+        let mut target_pt = screen_pt;
+        let _ = ScreenToClient(target, &mut target_pt);
+        (target, target_pt)
+    }
+
     fn send_background_click(step: &MacroStep) -> Result<()> {
         let hwnd = crate::window_list::find_window_handle(step.background_target_window.as_deref());
         let Some(hwnd) = hwnd else {
@@ -37709,32 +37892,8 @@ mod windows_overlay {
                 thread::sleep(Duration::from_millis(50));
             }
 
-            let x = step.get_x();
-            let y = step.get_y();
-
-            let mut screen_pt = POINT { x, y };
-            if step.background_client_coords {
-                let _ = ClientToScreen(hwnd, &mut screen_pt);
-            }
-
-            let mut target = hwnd;
-            if step.background_find_child {
-                let mut child_pt = screen_pt;
-                let _ = ScreenToClient(hwnd, &mut child_pt);
-                let child = ChildWindowFromPointEx(
-                    hwnd,
-                    child_pt,
-                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED,
-                );
-                if !child.0.is_null() && child != hwnd {
-                    target = child;
-                }
-            }
-
-            let mut target_pt = screen_pt;
-            let _ = ScreenToClient(target, &mut target_pt);
-
-            let lparam = LPARAM(((target_pt.y as u32 & 0xFFFF) << 16 | (target_pt.x as u32 & 0xFFFF)) as isize);
+            let (target, target_pt) = resolve_background_mouse_target(hwnd, step);
+            let lparam = pack_lparam_coords(target_pt.x, target_pt.y);
 
             // Send WM_MOUSEMOVE first to trigger hover effects
             let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lparam);
@@ -37812,30 +37971,7 @@ mod windows_overlay {
                 thread::sleep(Duration::from_millis(50));
             }
 
-            let x = step.get_x();
-            let y = step.get_y();
-
-            let mut screen_pt = POINT { x, y };
-            if step.background_client_coords {
-                let _ = ClientToScreen(hwnd, &mut screen_pt);
-            }
-
-            let mut target = hwnd;
-            if step.background_find_child {
-                let mut child_pt = screen_pt;
-                let _ = ScreenToClient(hwnd, &mut child_pt);
-                let child = ChildWindowFromPointEx(
-                    hwnd,
-                    child_pt,
-                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED,
-                );
-                if !child.0.is_null() && child != hwnd {
-                    target = child;
-                }
-            }
-
-            let mut target_pt = screen_pt;
-            let _ = ScreenToClient(target, &mut target_pt);
+            let (target, target_pt) = resolve_background_mouse_target(hwnd, step);
 
             let wparam = match step.background_mouse_button.as_str() {
                 "LeftDown" | "Drag" => WPARAM(0x0001),
