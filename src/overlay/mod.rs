@@ -33970,8 +33970,14 @@ mod windows_overlay {
             return;
         }
         let raw_key = interpolate_variables(&step.key);
-        let is_tracked_alias = raw_key.trim().starts_with('@');
         let target_pid = macro_memory_target_pid(step.memory_target_window.as_deref());
+        if let Some((ptr_target, path_segs)) = parse_android_lua_target(&raw_key) {
+            let value = read_android_lua_value(target_pid, &ptr_target, &path_segs).unwrap_or(-1.0);
+            set_variable_value(target_var, value);
+            TEXT_VARIABLES.lock().remove(target_var);
+            return;
+        }
+        let is_tracked_alias = raw_key.trim().starts_with('@');
         let value =
             resolve_memory_action_target(target_pid, &raw_key, true).and_then(|(pid, address)| {
                 read_macro_memory_value(pid, address, step.memory_value_type)
@@ -34590,6 +34596,208 @@ mod windows_overlay {
             addr = raw_ptr.checked_add_signed(off)?;
         }
         Some((0, addr))
+    }
+
+    /// Parses `AndroidLua::<module+offset [ptrs]> | <global.path.#>`.
+    pub(crate) fn parse_android_lua_target(text: &str) -> Option<(String, Vec<String>)> {
+        let trimmed = text.trim();
+        let rest = if trimmed.len() > 12 && trimmed[..12].eq_ignore_ascii_case("androidlua::") {
+            &trimmed[12..]
+        } else {
+            return None;
+        };
+        let (ptr_part, lua_path) = rest.split_once('|')?;
+        let ptr_target = format!("Android::{}", ptr_part.trim());
+        parse_android_pointer_target(&ptr_target)?;
+        let segs: Vec<String> = lua_path
+            .split('.')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segs.is_empty() {
+            return None;
+        }
+        Some((ptr_target, segs))
+    }
+
+    pub(crate) fn lua54_short_hash(bytes: &[u8], seed: u32) -> u32 {
+        let mut h = seed ^ (bytes.len() as u32);
+        for &b in bytes.iter().rev() {
+            h ^= h
+                .wrapping_shl(5)
+                .wrapping_add(h.wrapping_shr(2))
+                .wrapping_add(b as u32);
+        }
+        h
+    }
+
+    pub(crate) fn read_android_lua_value(
+        pid: Option<u32>,
+        ptr_target: &str,
+        path_segs: &[String],
+    ) -> Option<f64> {
+        let (_, lua_state_ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
+        let (android_pid, adb_path, adb_target, _) =
+            ensure_android_bridge_context_for_macro(pid.unwrap_or(0), false)?;
+        let active_pid = ANDROID_BRIDGE_CONTEXT
+            .lock()
+            .selected_pid
+            .unwrap_or(android_pid);
+        let read_mem = |addr: usize, len: usize| -> Option<Vec<u8>> {
+            crate::android_perf_watch::read_guest_memory_bytes(
+                &adb_path,
+                &adb_target,
+                active_pid,
+                addr,
+                len,
+            )
+        };
+        let read_u64 = |addr: usize| -> Option<usize> {
+            let b = read_mem(addr, 8)?;
+            Some(u64::from_le_bytes(b.try_into().ok()?) as usize)
+        };
+
+        let lua_state = read_u64(lua_state_ptr_addr)?;
+        if lua_state < 0x10000 {
+            return None;
+        }
+        let l_g = read_u64(lua_state + 0x18)?;
+        if l_g < 0x10000 {
+            return None;
+        }
+        // Read l_registry (+0x40) through seed (+0x60) in one round-trip.
+        let lg_slice = read_mem(l_g + 0x40, 36)?;
+        let l_reg = u64::from_le_bytes(lg_slice[0..8].try_into().ok()?) as usize;
+        let seed = u32::from_le_bytes(lg_slice[32..36].try_into().ok()?);
+        if l_reg < 0x10000 {
+            return None;
+        }
+        let reg_arr = read_u64(l_reg + 0x10)?;
+        if reg_arr < 0x10000 {
+            return None;
+        }
+        let g_tv = read_mem(reg_arr + 0x10, 16)?;
+        let mut cur_val = u64::from_le_bytes(g_tv[0..8].try_into().ok()?);
+        let mut cur_tt = g_tv[8];
+
+        for seg in path_segs {
+            if (cur_tt & 0x0f) != 5 || cur_val < 0x10000 {
+                return None;
+            }
+            let hdr = read_mem(cur_val as usize, 32)?;
+            let lsizenode = hdr[11];
+            let alimit = u32::from_le_bytes(hdr[12..16].try_into().ok()?);
+            let arr_ptr = u64::from_le_bytes(hdr[16..24].try_into().ok()?) as usize;
+            let node_ptr = u64::from_le_bytes(hdr[24..32].try_into().ok()?) as usize;
+
+            if seg == "#" {
+                if alimit == 0 || arr_ptr < 0x10000 {
+                    return Some(0.0);
+                }
+                let cap = (alimit as usize).min(4096);
+                let arr_bytes = read_mem(arr_ptr, cap * 16)?;
+                let mut count = 0usize;
+                for i in 0..cap {
+                    if (arr_bytes[i * 16 + 8] & 0x0f) == 0 {
+                        break;
+                    }
+                    count += 1;
+                }
+                return Some(count as f64);
+            }
+
+            if let Ok(ik) = seg.parse::<i64>() {
+                if ik >= 1 && (ik as u64) <= alimit as u64 && arr_ptr >= 0x10000 {
+                    let tv = read_mem(arr_ptr + ((ik - 1) as usize) * 16, 16)?;
+                    cur_val = u64::from_le_bytes(tv[0..8].try_into().ok()?);
+                    cur_tt = tv[8];
+                    continue;
+                }
+                if lsizenode > 16 || node_ptr < 0x10000 {
+                    return None;
+                }
+                let nsize = 1usize << lsizenode;
+                let nb = read_mem(node_ptr, nsize * 24)?;
+                let target = ik as u64;
+                let mut found = None;
+                for i in 0..nsize {
+                    let off = i * 24;
+                    if nb[off + 9] == 0x03
+                        && u64::from_le_bytes(nb[off + 16..off + 24].try_into().ok()?) == target
+                    {
+                        found = Some((
+                            u64::from_le_bytes(nb[off..off + 8].try_into().ok()?),
+                            nb[off + 8],
+                        ));
+                        break;
+                    }
+                }
+                let (v, t) = found?;
+                cur_val = v;
+                cur_tt = t;
+                continue;
+            }
+
+            if lsizenode > 20 || node_ptr < 0x10000 {
+                return None;
+            }
+            let nsize = 1usize << lsizenode;
+            let kb = seg.as_bytes();
+            let mut idx = (lua54_short_hash(kb, seed) as usize) & (nsize - 1);
+            let mut matched = None;
+            for _ in 0..32 {
+                let nb = read_mem(node_ptr + idx * 24, 24)?;
+                let val = u64::from_le_bytes(nb[0..8].try_into().ok()?);
+                let vtt = nb[8];
+                let ktt = nb[9];
+                let nxt = i32::from_le_bytes(nb[12..16].try_into().ok()?);
+                let kval = u64::from_le_bytes(nb[16..24].try_into().ok()?) as usize;
+                if (ktt & 0x0f) == 4 && kval >= 0x10000 {
+                    let ts = read_mem(kval, 64)?;
+                    let slen = if ts[8] == 0x04 {
+                        ts[11] as usize
+                    } else {
+                        u64::from_le_bytes(ts[16..24].try_into().ok()?) as usize
+                    };
+                    let eq = if slen == kb.len() {
+                        if slen <= 40 {
+                            &ts[24..24 + slen] == kb
+                        } else if slen <= 256 {
+                            read_mem(kval + 24, slen).as_deref() == Some(kb)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if eq {
+                        matched = Some((val, vtt));
+                        break;
+                    }
+                }
+                if nxt == 0 {
+                    break;
+                }
+                let next_idx = idx as isize + nxt as isize;
+                if next_idx < 0 || next_idx as usize >= nsize {
+                    break;
+                }
+                idx = next_idx as usize;
+            }
+            let (v, t) = matched?;
+            cur_val = v;
+            cur_tt = t;
+        }
+
+        match cur_tt & 0x0f {
+            1 => Some(if cur_tt == 0x11 { 1.0 } else { 0.0 }),
+            3 => match cur_tt {
+                0x03 => Some((cur_val as i64) as f64),
+                0x13 => Some(f64::from_bits(cur_val)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn resolve_android_module_gva_opt(
@@ -43747,6 +43955,25 @@ mod tests {
         assert_eq!(
             super::windows_overlay::parse_android_pointer_target("Android::libil2cpp.so+0x30649F8"),
             Some(("Android::libil2cpp.so", 0x30649F8, vec![]))
+        );
+        assert_eq!(
+            super::windows_overlay::parse_android_lua_target(
+                "AndroidLua::libigame.so+0xAA4268 [0, 8, 8] | ed.StageBattleController.battleEngine.battleEndCheckSystem.leftZombieCount"
+            ),
+            Some((
+                "Android::libigame.so+0xAA4268 [0, 8, 8]".to_string(),
+                vec![
+                    "ed".to_string(),
+                    "StageBattleController".to_string(),
+                    "battleEngine".to_string(),
+                    "battleEndCheckSystem".to_string(),
+                    "leftZombieCount".to_string(),
+                ]
+            ))
+        );
+        assert_eq!(
+            super::windows_overlay::lua54_short_hash(b"BattleEngine", 0xc51d1fb4),
+            0xd03523df
         );
     }
 }
