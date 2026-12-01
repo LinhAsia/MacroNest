@@ -1,7 +1,9 @@
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    SM_CXSCREEN, SM_CYSCREEN,
 };
 
 use super::{
@@ -280,6 +282,34 @@ pub(crate) fn evaluate_math_expression_f64(expr: &str) -> f64 {
                         let target_arg = args.first().map(|s| s.as_str()).unwrap_or("");
                         let val = get_window_rect_for_target(target_arg)
                             .map(|r| r.bottom as f64)
+                            .unwrap_or(0.0);
+                        val.to_string()
+                    }
+                    "window.client_x" | "window_client_x" | "window.client_left" | "window_client_left" => {
+                        let target_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+                        let val = get_client_rect_for_target(target_arg)
+                            .map(|r| r.left as f64)
+                            .unwrap_or(0.0);
+                        val.to_string()
+                    }
+                    "window.client_y" | "window_client_y" | "window.client_top" | "window_client_top" => {
+                        let target_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+                        let val = get_client_rect_for_target(target_arg)
+                            .map(|r| r.top as f64)
+                            .unwrap_or(0.0);
+                        val.to_string()
+                    }
+                    "window.client_w" | "window_client_w" | "window.client_width" | "window_client_width" => {
+                        let target_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+                        let val = get_client_rect_for_target(target_arg)
+                            .map(|r| (r.right - r.left).max(0) as f64)
+                            .unwrap_or(0.0);
+                        val.to_string()
+                    }
+                    "window.client_h" | "window_client_h" | "window.client_height" | "window_client_height" => {
+                        let target_arg = args.first().map(|s| s.as_str()).unwrap_or("");
+                        let val = get_client_rect_for_target(target_arg)
+                            .map(|r| (r.bottom - r.top).max(0) as f64)
                             .unwrap_or(0.0);
                         val.to_string()
                     }
@@ -1284,6 +1314,30 @@ pub(crate) fn get_window_rect_for_target(arg: &str) -> Option<RECT> {
     }
 }
 
+pub(crate) fn get_client_rect_for_target(arg: &str) -> Option<RECT> {
+    let target = resolve_expression_window_target(arg);
+    let hwnd = if target.is_empty() {
+        crate::window_list::find_window_handle(None)?
+    } else {
+        crate::window_list::find_window_handle(Some(&target))?
+    };
+    let mut client = RECT::default();
+    let mut origin = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetClientRect(hwnd, &mut client).is_ok() && ClientToScreen(hwnd, &mut origin).as_bool()
+        {
+            Some(RECT {
+                left: origin.x + client.left,
+                top: origin.y + client.top,
+                right: origin.x + client.right,
+                bottom: origin.y + client.bottom,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct NearestTableRowResult {
     name: String,
@@ -1830,6 +1884,16 @@ fn get_object_property_value(token: &str) -> Option<i32> {
             return Some(rect.left + ((rect.right - rect.left) / 2));
         } else if prop_name.eq_ignore_ascii_case("centery") || prop_name.eq_ignore_ascii_case("cy") {
             return Some(rect.top + ((rect.bottom - rect.top) / 2));
+        } else if let Some(crect) = get_client_rect_for_target("") {
+            if prop_name.eq_ignore_ascii_case("client_x") || prop_name.eq_ignore_ascii_case("client_left") {
+                return Some(crect.left);
+            } else if prop_name.eq_ignore_ascii_case("client_y") || prop_name.eq_ignore_ascii_case("client_top") {
+                return Some(crect.top);
+            } else if prop_name.eq_ignore_ascii_case("client_w") || prop_name.eq_ignore_ascii_case("client_width") {
+                return Some((crect.right - crect.left).max(0));
+            } else if prop_name.eq_ignore_ascii_case("client_h") || prop_name.eq_ignore_ascii_case("client_height") {
+                return Some((crect.bottom - crect.top).max(0));
+            }
         }
         return None;
     }

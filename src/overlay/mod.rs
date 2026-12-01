@@ -32675,7 +32675,7 @@ mod windows_overlay {
                 let right_str = resolve_expression_argument_text(right_expr);
 
                 if is_math_expression_or_numeric(&left_str)
-                    && is_math_expression_or_numeric(&right_str)
+                    && (right_str.trim().is_empty() || is_math_expression_or_numeric(&right_str))
                 {
                     let evaluate_operand = |expr: &str, fallback: f64| -> f64 {
                         if expr.trim().is_empty() {
@@ -32888,7 +32888,7 @@ mod windows_overlay {
         }
     }
 
-    fn evaluate_if_condition(step: &MacroStep) -> bool {
+    pub(super) fn evaluate_if_condition(step: &MacroStep) -> bool {
         let mut result = evaluate_single_condition(
             step.if_condition_type,
             &step.if_variable_name,
@@ -44859,6 +44859,38 @@ mod tests {
             "AndroidLua::libigame.so+0xAA4268 [0, 8, 8] | ed.Sys.[unclosed.x",
         )
         .is_none());
+    }
+
+    #[test]
+    fn variable_condition_with_empty_expr_uses_compare_value() {
+        use super::math_expr::{evaluate_math_expression_f64, set_variable_value};
+        use super::windows_overlay::evaluate_if_condition;
+        use crate::model::{ExtraCondition, IfConditionType, MacroAction, MacroStep};
+
+        set_variable_value("tgt_cnt", 0.0);
+        set_variable_value("scan_i", 1.0);
+        set_variable_value("cnt", 20.0);
+        let step = MacroStep {
+            action: MacroAction::IfStart,
+            if_condition_type: IfConditionType::Variable,
+            if_variable_name: "tgt_cnt".to_string(),
+            if_operator: "<".to_string(),
+            if_compare_value: 5,
+            extra_conditions: vec![ExtraCondition {
+                join_operator: "AND".to_string(),
+                condition_type: IfConditionType::Variable,
+                variable_name: "scan_i".to_string(),
+                operator: "<=".to_string(),
+                compare_value: 0,
+                expression: "{cnt}".to_string(),
+                ..ExtraCondition::default()
+            }],
+            ..MacroStep::default()
+        };
+        assert!(evaluate_if_condition(&step));
+        set_variable_value("tgt_cnt", 5.0);
+        assert!(!evaluate_if_condition(&step));
+        let _ = evaluate_math_expression_f64("window.client_x(Android 2)");
     }
 }
 
