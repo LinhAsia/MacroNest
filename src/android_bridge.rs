@@ -754,14 +754,23 @@ pub fn write_android_memory_bytes(
     address: usize,
     bytes: &[u8],
 ) -> Result<(), String> {
+    use base64::Engine as _;
+
     if bytes.is_empty() {
         return Ok(());
     }
-    let hex_clean: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    // Base64 avoids POSIX shell `$()` / NUL-byte stripping and `\x` portability issues.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let subcmd = format!(
-        "printf $(echo '{hex_clean}' | sed 's/\\(..\\)/\\\\x\\1/g') | dd of=/proc/{pid}/mem bs=1 seek={address} count={} conv=notrunc 2>/dev/null",
+        "echo '{b64}' | base64 -d | dd of=/proc/{pid}/mem bs=1 seek={address} count={} conv=notrunc 2>/dev/null && echo __MN_WOK__",
         bytes.len()
     );
+    if let Ok(out) = crate::android_perf_watch::adb_shell_fast(adb, target, &subcmd) {
+        if out.contains("__MN_WOK__") {
+            return Ok(());
+        }
+    }
+
     let commands = [
         format!("su -c \"{subcmd}\""),
         format!("su 0 sh -c \"{subcmd}\""),
@@ -770,7 +779,7 @@ pub fn write_android_memory_bytes(
 
     for cmd in &commands {
         if let Ok(out) = run_adb_command(adb, &["-s", target, "shell", cmd]) {
-            if !out.contains("Permission denied") && !out.contains("failed") {
+            if out.contains("__MN_WOK__") && !out.contains("Permission denied") && !out.contains("failed") {
                 return Ok(());
             }
         }

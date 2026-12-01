@@ -34084,6 +34084,30 @@ mod windows_overlay {
         }
 
         let raw_key = interpolate_variables(&step.key);
+        if let Some((ptr_target, path_segs)) = parse_android_lua_target(&raw_key) {
+            let raw_value = interpolate_variables(&step.memory_write_value);
+            let trimmed_val = raw_value.trim();
+            let val = if trimmed_val.eq_ignore_ascii_case("true") {
+                1.0
+            } else if trimmed_val.eq_ignore_ascii_case("false") {
+                0.0
+            } else if let Ok(v) = trimmed_val.parse::<f64>() {
+                v
+            } else {
+                evaluate_math_expression_f64(&raw_value)
+            };
+            if !val.is_finite() {
+                return;
+            }
+            let as_float = matches!(
+                step.memory_value_type,
+                crate::model::MemoryValueType::F32 | crate::model::MemoryValueType::F64
+            );
+            let restore_id = step.memory_restore_on_exit.then_some(preset_id.unwrap_or(0));
+            let target_pid = macro_memory_target_pid(step.memory_target_window.as_deref());
+            write_android_lua_value(target_pid, &ptr_target, &path_segs, val, as_float, restore_id);
+            return;
+        }
         let Some((pid, address)) = resolve_memory_action_target(
             macro_memory_target_pid(step.memory_target_window.as_deref()),
             &raw_key,
@@ -34720,6 +34744,66 @@ mod windows_overlay {
         }
     }
 
+    /// Encodes a Lua 5.4 scalar write (`val` + `tt`) while refusing to overwrite GC pointers.
+    pub(crate) fn encode_lua_tvalue_write(
+        old_bytes: &[u8],
+        val: f64,
+        as_float: bool,
+    ) -> Option<(usize, Vec<u8>)> {
+        if old_bytes.len() < 9 || !val.is_finite() {
+            return None;
+        }
+        let old_tt = old_bytes[8];
+        match old_tt & 0x0f {
+            1 => Some((8, vec![if val != 0.0 { 0x11 } else { 0x01 }])),
+            0 | 3 => {
+                let fits_i64 = !as_float
+                    && val.fract() == 0.0
+                    && val >= (i64::MIN as f64)
+                    && val < 9_223_372_036_854_775_808.0;
+                let mut out = Vec::with_capacity(9);
+                if fits_i64 {
+                    out.extend_from_slice(&(val as i64).to_le_bytes());
+                    out.push(0x03);
+                } else {
+                    out.extend_from_slice(&val.to_bits().to_le_bytes());
+                    out.push(0x13);
+                }
+                Some((0, out))
+            }
+            _ => None,
+        }
+    }
+
+    fn write_lua_guest_mem(
+        host_pid: u32,
+        bridge_delta: Option<isize>,
+        adb_path: &std::path::Path,
+        adb_target: &str,
+        active_pid: u32,
+        addr: usize,
+        bytes: &[u8],
+    ) -> bool {
+        if host_pid != 0
+            && let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(
+                host_pid,
+                addr,
+                bridge_delta,
+            )
+            && crate::process_memory::write_code_bytes(host_pid, hva, bytes).is_ok()
+        {
+            return true;
+        }
+        crate::android_bridge::write_android_memory_bytes(
+            adb_path,
+            adb_target,
+            active_pid,
+            addr,
+            bytes,
+        )
+        .is_ok()
+    }
+
     fn count_lua_array_prefix(arr_bytes: &[u8]) -> (usize, bool) {
         let slots = arr_bytes.len() / 16;
         let mut count = 0usize;
@@ -34768,7 +34852,7 @@ mod windows_overlay {
         adb_target: &str,
         active_pid: u32,
         cached: &CachedLuaPath,
-    ) -> Result<Option<f64>, ()> {
+    ) -> Result<(Option<f64>, Option<(usize, [u8; 9])>), ()> {
         let mut reqs: Vec<(usize, usize)> = cached
             .hops
             .iter()
@@ -34845,9 +34929,9 @@ mod windows_overlay {
 
         match cached.leaf {
             CachedLuaLeaf::Node {
+                addr,
                 expected_ktt,
                 expected_kval,
-                ..
             } => {
                 let b = chunks.get(leaf_idx).and_then(|c| c.as_ref()).ok_or(())?;
                 let val = u64::from_le_bytes(b[0..8].try_into().map_err(|_| ())?);
@@ -34857,13 +34941,15 @@ mod windows_overlay {
                 if (ktt & 0x0f) != (expected_ktt & 0x0f) || kval != expected_kval {
                     return Err(());
                 }
-                Ok(decode_lua_tvalue_number(vtt, val))
+                let raw9: [u8; 9] = b[0..9].try_into().map_err(|_| ())?;
+                Ok((decode_lua_tvalue_number(vtt, val), Some((addr, raw9))))
             }
-            CachedLuaLeaf::ArraySlot { .. } => {
+            CachedLuaLeaf::ArraySlot { addr } => {
                 let b = chunks.get(leaf_idx).and_then(|c| c.as_ref()).ok_or(())?;
                 let val = u64::from_le_bytes(b[0..8].try_into().map_err(|_| ())?);
                 let vtt = b[8];
-                Ok(decode_lua_tvalue_number(vtt, val))
+                let raw9: [u8; 9] = b[0..9].try_into().map_err(|_| ())?;
+                Ok((decode_lua_tvalue_number(vtt, val), Some((addr, raw9))))
             }
             CachedLuaLeaf::ArrayLen {
                 alimit, arr_ptr, ..
@@ -34875,7 +34961,7 @@ mod windows_overlay {
                     return Err(());
                 }
                 if alimit == 0 || arr_ptr < 0x10000 {
-                    return Ok(Some(0.0));
+                    return Ok((Some(0.0), None));
                 }
                 let first_chunk = chunks.get(leaf_idx + 1).and_then(|c| c.as_ref()).ok_or(())?;
                 let (mut count, hit_nil) = count_lua_array_prefix(first_chunk);
@@ -34893,7 +34979,7 @@ mod windows_overlay {
                     .ok_or(())?;
                     count += count_lua_array_prefix(&rest).0;
                 }
-                Ok(Some(count as f64))
+                Ok((Some(count as f64), None))
             }
         }
     }
@@ -34902,6 +34988,64 @@ mod windows_overlay {
         pid: Option<u32>,
         ptr_target: &str,
         path_segs: &[String],
+    ) -> Option<f64> {
+        access_android_lua_value(pid, ptr_target, path_segs, None)
+    }
+
+    /// Writes a scalar Lua value (integer/float/bool) to a resolved `AndroidLua::` path.
+    pub(crate) fn write_android_lua_value(
+        pid: Option<u32>,
+        ptr_target: &str,
+        path_segs: &[String],
+        val: f64,
+        as_float: bool,
+        restore_preset_id: Option<u32>,
+    ) -> bool {
+        access_android_lua_value(pid, ptr_target, path_segs, Some((val, as_float, restore_preset_id))).is_some()
+    }
+
+    fn apply_android_lua_write(
+        host_pid: u32,
+        bridge_delta: Option<isize>,
+        adb_path: &std::path::Path,
+        adb_target: &str,
+        active_pid: u32,
+        leaf_addr: usize,
+        orig9: [u8; 9],
+        new_val: f64,
+        as_float: bool,
+        restore_preset_id: Option<u32>,
+    ) -> Option<f64> {
+        let (byte_off, patch_bytes) = encode_lua_tvalue_write(&orig9, new_val, as_float)?;
+        let write_addr = leaf_addr + byte_off;
+        if let Some(preset_id) = restore_preset_id {
+            let mut patches = ACTIVE_MEMORY_PATCHES.lock();
+            let list = patches.entry(preset_id).or_default();
+            if !list.iter().any(|(p, a, _)| *p == host_pid && *a == write_addr) {
+                list.push((
+                    host_pid,
+                    write_addr,
+                    orig9[byte_off..byte_off + patch_bytes.len()].to_vec(),
+                ));
+            }
+        }
+        write_lua_guest_mem(
+            host_pid,
+            bridge_delta,
+            adb_path,
+            adb_target,
+            active_pid,
+            write_addr,
+            &patch_bytes,
+        )
+        .then_some(new_val)
+    }
+
+    fn access_android_lua_value(
+        pid: Option<u32>,
+        ptr_target: &str,
+        path_segs: &[String],
+        write_spec: Option<(f64, bool, Option<u32>)>,
     ) -> Option<f64> {
         let host_pid = pid.unwrap_or(0);
         let ctx_before = ANDROID_BRIDGE_CONTEXT.lock().clone();
@@ -34942,7 +35086,24 @@ mod windows_overlay {
                 active_pid,
                 &cached,
             ) {
-                Ok(val) => return val,
+                Ok((val, leaf_write)) => {
+                    if let Some((new_val, as_float, restore_id)) = write_spec {
+                        let (leaf_addr, orig9) = leaf_write?;
+                        return apply_android_lua_write(
+                            host_pid,
+                            bridge_delta,
+                            &adb_path,
+                            &adb_target,
+                            active_pid,
+                            leaf_addr,
+                            orig9,
+                            new_val,
+                            as_float,
+                            restore_id,
+                        );
+                    }
+                    return val;
+                }
                 Err(()) => {
                     ANDROID_LUA_PATH_CACHE.lock().remove(&path_cache_key);
                 }
@@ -35015,6 +35176,7 @@ mod windows_overlay {
         let mut cur_tt = root.g_tt;
         let mut hops: Vec<CachedLuaHop> = Vec::with_capacity(path_segs.len());
         let mut last_leaf: Option<CachedLuaLeaf> = None;
+        let mut leaf_write: Option<(usize, [u8; 9])> = None;
 
         for (seg_idx, seg) in path_segs.iter().enumerate() {
             let is_last = seg_idx + 1 == path_segs.len();
@@ -35065,6 +35227,8 @@ mod windows_overlay {
                     let v = u64::from_le_bytes(tv[0..8].try_into().ok()?);
                     let t = tv[8];
                     if is_last {
+                        let raw9: [u8; 9] = tv[0..9].try_into().ok()?;
+                        leaf_write = Some((slot_addr, raw9));
                         last_leaf = Some(CachedLuaLeaf::ArraySlot { addr: slot_addr });
                     } else {
                         hops.push(CachedLuaHop {
@@ -35102,6 +35266,10 @@ mod windows_overlay {
                 }
                 let (node_addr, v, t) = found?;
                 if is_last {
+                    let mut raw9 = [0u8; 9];
+                    raw9[0..8].copy_from_slice(&v.to_le_bytes());
+                    raw9[8] = t;
+                    leaf_write = Some((node_addr, raw9));
                     last_leaf = Some(CachedLuaLeaf::Node {
                         addr: node_addr,
                         expected_ktt: 0x03,
@@ -35183,6 +35351,10 @@ mod windows_overlay {
             }
             let (node_addr, ktt, kval, v, t) = matched?;
             if is_last {
+                let mut raw9 = [0u8; 9];
+                raw9[0..8].copy_from_slice(&v.to_le_bytes());
+                raw9[8] = t;
+                leaf_write = Some((node_addr, raw9));
                 last_leaf = Some(CachedLuaLeaf::Node {
                     addr: node_addr,
                     expected_ktt: ktt,
@@ -35206,6 +35378,21 @@ mod windows_overlay {
             ANDROID_LUA_PATH_CACHE
                 .lock()
                 .insert(path_cache_key, CachedLuaPath { hops, leaf });
+        }
+        if let Some((new_val, as_float, restore_id)) = write_spec {
+            let (leaf_addr, orig9) = leaf_write?;
+            return apply_android_lua_write(
+                host_pid,
+                bridge_delta,
+                &adb_path,
+                &adb_target,
+                active_pid,
+                leaf_addr,
+                orig9,
+                new_val,
+                as_float,
+                restore_id,
+            );
         }
         decode_lua_tvalue_number(cur_tt, cur_val)
     }
@@ -44499,6 +44686,41 @@ mod tests {
             Ok(true)
         );
         assert!(!ANDROID_LUA_PATH_CACHE.lock().contains_key(&key));
+    }
+
+    #[test]
+    fn encode_lua_tvalue_write_handles_ints_floats_bools_and_guards_gc() {
+        use super::windows_overlay::encode_lua_tvalue_write;
+
+        let mut int_slot = [0u8; 9];
+        int_slot[8] = 0x03;
+        let (off, bytes) = encode_lua_tvalue_write(&int_slot, 42.0, false).unwrap();
+        assert_eq!(off, 0);
+        assert_eq!(&bytes[0..8], &42i64.to_le_bytes());
+        assert_eq!(bytes[8], 0x03);
+
+        let (off, bytes) = encode_lua_tvalue_write(&int_slot, 42.0, true).unwrap();
+        assert_eq!(off, 0);
+        assert_eq!(&bytes[0..8], &42.0f64.to_bits().to_le_bytes());
+        assert_eq!(bytes[8], 0x13);
+
+        // Fractional values never truncate to integer even when an integer type is selected.
+        let (off, bytes) = encode_lua_tvalue_write(&int_slot, 2.5, false).unwrap();
+        assert_eq!(off, 0);
+        assert_eq!(&bytes[0..8], &2.5f64.to_bits().to_le_bytes());
+        assert_eq!(bytes[8], 0x13);
+
+        let mut bool_slot = [0u8; 9];
+        bool_slot[8] = 0x01;
+        assert_eq!(encode_lua_tvalue_write(&bool_slot, 1.0, false), Some((8, vec![0x11])));
+        bool_slot[8] = 0x11;
+        assert_eq!(encode_lua_tvalue_write(&bool_slot, 0.0, false), Some((8, vec![0x01])));
+
+        for gc_tag in [0x04u8, 0x45, 0x46, 0x07] {
+            let mut gc_slot = [0u8; 9];
+            gc_slot[8] = gc_tag;
+            assert_eq!(encode_lua_tvalue_write(&gc_slot, 1.0, false), None);
+        }
     }
 }
 
