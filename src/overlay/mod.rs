@@ -34631,20 +34631,292 @@ mod windows_overlay {
         h
     }
 
+    #[derive(Clone, Copy)]
+    struct CachedLuaRoot {
+        seed: u32,
+        g_table: usize,
+        g_tt: u8,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CachedLuaHop {
+        addr: usize,
+        len: usize,
+        expected_ktt: u8,
+        expected_kval: u64,
+        expected_vtt: u8,
+        expected_val: u64,
+    }
+
+    #[derive(Clone)]
+    enum CachedLuaLeaf {
+        Node {
+            addr: usize,
+            expected_ktt: u8,
+            expected_kval: u64,
+        },
+        ArraySlot {
+            addr: usize,
+        },
+        ArrayLen {
+            table_addr: usize,
+            alimit: u32,
+            arr_ptr: usize,
+        },
+    }
+
+    #[derive(Clone)]
+    struct CachedLuaPath {
+        hops: Vec<CachedLuaHop>,
+        leaf: CachedLuaLeaf,
+    }
+
+    static ANDROID_LUA_ROOT_CACHE: Lazy<Mutex<HashMap<(u32, String), CachedLuaRoot>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+    static ANDROID_LUA_PATH_CACHE: Lazy<Mutex<HashMap<(u32, String), CachedLuaPath>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    fn decode_lua_tvalue_number(tt: u8, val: u64) -> Option<f64> {
+        match tt & 0x0f {
+            1 => Some(if tt == 0x11 { 1.0 } else { 0.0 }),
+            3 => match tt {
+                0x03 => Some((val as i64) as f64),
+                0x13 => Some(f64::from_bits(val)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn count_lua_array_prefix(arr_bytes: &[u8]) -> (usize, bool) {
+        let slots = arr_bytes.len() / 16;
+        let mut count = 0usize;
+        for i in 0..slots {
+            if (arr_bytes[i * 16 + 8] & 0x0f) == 0 {
+                return (count, true);
+            }
+            count += 1;
+        }
+        (count, false)
+    }
+
+    fn read_lua_guest_mem(
+        host_pid: u32,
+        bridge_delta: Option<isize>,
+        adb_path: &std::path::Path,
+        adb_target: &str,
+        active_pid: u32,
+        addr: usize,
+        len: usize,
+    ) -> Option<Vec<u8>> {
+        if host_pid != 0
+            && let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(
+                host_pid,
+                addr,
+                bridge_delta,
+            )
+            && let Ok(bytes) = crate::process_memory::read_memory_bytes(host_pid, hva, len)
+            && bytes.len() >= len
+        {
+            return Some(bytes);
+        }
+        crate::android_perf_watch::read_guest_memory_bytes(
+            adb_path,
+            adb_target,
+            active_pid,
+            addr,
+            len,
+        )
+    }
+
+    fn try_read_cached_lua_path(
+        host_pid: u32,
+        bridge_delta: Option<isize>,
+        adb_path: &std::path::Path,
+        adb_target: &str,
+        active_pid: u32,
+        cached: &CachedLuaPath,
+    ) -> Result<Option<f64>, ()> {
+        let mut reqs: Vec<(usize, usize)> = cached
+            .hops
+            .iter()
+            .map(|h| (h.addr, h.len))
+            .collect();
+        let leaf_idx = reqs.len();
+        match cached.leaf {
+            CachedLuaLeaf::Node { addr, .. } => reqs.push((addr, 24)),
+            CachedLuaLeaf::ArraySlot { addr } => reqs.push((addr, 16)),
+            CachedLuaLeaf::ArrayLen {
+                table_addr,
+                alimit,
+                arr_ptr,
+            } => {
+                reqs.push((table_addr, 32));
+                if alimit > 0 && arr_ptr >= 0x10000 {
+                    reqs.push((arr_ptr, (alimit as usize).min(32) * 16));
+                }
+            }
+        }
+
+        // Prefer instant host RAM reads if mapped; otherwise 1 batched ADB shell invocation.
+        let mut chunks: Vec<Option<Vec<u8>>> = Vec::with_capacity(reqs.len());
+        let mut used_host = host_pid != 0;
+        if used_host {
+            for &(addr, len) in &reqs {
+                if let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(
+                    host_pid,
+                    addr,
+                    bridge_delta,
+                ) && let Ok(b) = crate::process_memory::read_memory_bytes(host_pid, hva, len)
+                    && b.len() >= len
+                {
+                    chunks.push(Some(b));
+                } else {
+                    used_host = false;
+                    chunks.clear();
+                    break;
+                }
+            }
+        }
+        if !used_host {
+            chunks = crate::android_perf_watch::read_guest_memory_batch(
+                adb_path,
+                adb_target,
+                active_pid,
+                &reqs,
+            )
+            .ok_or(())?;
+        }
+
+        for (i, hop) in cached.hops.iter().enumerate() {
+            let b = chunks.get(i).and_then(|c| c.as_ref()).ok_or(())?;
+            if hop.len == 24 {
+                let val = u64::from_le_bytes(b[0..8].try_into().map_err(|_| ())?);
+                let vtt = b[8];
+                let ktt = b[9];
+                let kval = u64::from_le_bytes(b[16..24].try_into().map_err(|_| ())?);
+                if (ktt & 0x0f) != (hop.expected_ktt & 0x0f)
+                    || kval != hop.expected_kval
+                    || vtt != hop.expected_vtt
+                    || val != hop.expected_val
+                {
+                    return Err(());
+                }
+            } else {
+                let val = u64::from_le_bytes(b[0..8].try_into().map_err(|_| ())?);
+                let vtt = b[8];
+                if vtt != hop.expected_vtt || val != hop.expected_val {
+                    return Err(());
+                }
+            }
+        }
+
+        match cached.leaf {
+            CachedLuaLeaf::Node {
+                expected_ktt,
+                expected_kval,
+                ..
+            } => {
+                let b = chunks.get(leaf_idx).and_then(|c| c.as_ref()).ok_or(())?;
+                let val = u64::from_le_bytes(b[0..8].try_into().map_err(|_| ())?);
+                let vtt = b[8];
+                let ktt = b[9];
+                let kval = u64::from_le_bytes(b[16..24].try_into().map_err(|_| ())?);
+                if (ktt & 0x0f) != (expected_ktt & 0x0f) || kval != expected_kval {
+                    return Err(());
+                }
+                Ok(decode_lua_tvalue_number(vtt, val))
+            }
+            CachedLuaLeaf::ArraySlot { .. } => {
+                let b = chunks.get(leaf_idx).and_then(|c| c.as_ref()).ok_or(())?;
+                let val = u64::from_le_bytes(b[0..8].try_into().map_err(|_| ())?);
+                let vtt = b[8];
+                Ok(decode_lua_tvalue_number(vtt, val))
+            }
+            CachedLuaLeaf::ArrayLen {
+                alimit, arr_ptr, ..
+            } => {
+                let hdr = chunks.get(leaf_idx).and_then(|c| c.as_ref()).ok_or(())?;
+                let cur_alimit = u32::from_le_bytes(hdr[12..16].try_into().map_err(|_| ())?);
+                let cur_arr = u64::from_le_bytes(hdr[16..24].try_into().map_err(|_| ())?) as usize;
+                if cur_alimit != alimit || cur_arr != arr_ptr {
+                    return Err(());
+                }
+                if alimit == 0 || arr_ptr < 0x10000 {
+                    return Ok(Some(0.0));
+                }
+                let first_chunk = chunks.get(leaf_idx + 1).and_then(|c| c.as_ref()).ok_or(())?;
+                let (mut count, hit_nil) = count_lua_array_prefix(first_chunk);
+                if !hit_nil && alimit > 32 {
+                    let cap = (alimit as usize).min(4096);
+                    let rest = read_lua_guest_mem(
+                        host_pid,
+                        bridge_delta,
+                        adb_path,
+                        adb_target,
+                        active_pid,
+                        arr_ptr + 32 * 16,
+                        (cap - 32) * 16,
+                    )
+                    .ok_or(())?;
+                    count += count_lua_array_prefix(&rest).0;
+                }
+                Ok(Some(count as f64))
+            }
+        }
+    }
+
     pub(crate) fn read_android_lua_value(
         pid: Option<u32>,
         ptr_target: &str,
         path_segs: &[String],
     ) -> Option<f64> {
-        let (_, lua_state_ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
-        let (android_pid, adb_path, adb_target, _) =
-            ensure_android_bridge_context_for_macro(pid.unwrap_or(0), false)?;
+        let host_pid = pid.unwrap_or(0);
+        let ctx_before = ANDROID_BRIDGE_CONTEXT.lock().clone();
+        let have_ctx = ctx_before.is_connected
+            && ctx_before.selected_pid.is_some()
+            && ctx_before.adb_path.is_some()
+            && !ctx_before.selected_target.is_empty();
+        let (android_pid, adb_path, adb_target, bridge_delta) = if have_ctx {
+            (
+                ctx_before.selected_pid?,
+                ctx_before.adb_path?,
+                ctx_before.selected_target,
+                ctx_before.delta,
+            )
+        } else {
+            resolve_android_memory_target(pid, ptr_target, ptr_target)?;
+            ensure_android_bridge_context_for_macro(host_pid, false)?
+        };
         let active_pid = ANDROID_BRIDGE_CONTEXT
             .lock()
             .selected_pid
             .unwrap_or(android_pid);
+
+        let path_cache_key = (
+            active_pid,
+            format!("{ptr_target}|{}", path_segs.join(".")),
+        );
+        if let Some(cached) = ANDROID_LUA_PATH_CACHE.lock().get(&path_cache_key).cloned() {
+            match try_read_cached_lua_path(
+                host_pid,
+                bridge_delta,
+                &adb_path,
+                &adb_target,
+                active_pid,
+                &cached,
+            ) {
+                Ok(val) => return val,
+                Err(()) => {
+                    ANDROID_LUA_PATH_CACHE.lock().remove(&path_cache_key);
+                }
+            }
+        }
+
         let read_mem = |addr: usize, len: usize| -> Option<Vec<u8>> {
-            crate::android_perf_watch::read_guest_memory_bytes(
+            read_lua_guest_mem(
+                host_pid,
+                bridge_delta,
                 &adb_path,
                 &adb_target,
                 active_pid,
@@ -34657,60 +34929,112 @@ mod windows_overlay {
             Some(u64::from_le_bytes(b.try_into().ok()?) as usize)
         };
 
-        let lua_state = read_u64(lua_state_ptr_addr)?;
-        if lua_state < 0x10000 {
-            return None;
-        }
-        let l_g = read_u64(lua_state + 0x18)?;
-        if l_g < 0x10000 {
-            return None;
-        }
-        // Read l_registry (+0x40) through seed (+0x60) in one round-trip.
-        let lg_slice = read_mem(l_g + 0x40, 36)?;
-        let l_reg = u64::from_le_bytes(lg_slice[0..8].try_into().ok()?) as usize;
-        let seed = u32::from_le_bytes(lg_slice[32..36].try_into().ok()?);
-        if l_reg < 0x10000 {
-            return None;
-        }
-        let reg_arr = read_u64(l_reg + 0x10)?;
-        if reg_arr < 0x10000 {
-            return None;
-        }
-        let g_tv = read_mem(reg_arr + 0x10, 16)?;
-        let mut cur_val = u64::from_le_bytes(g_tv[0..8].try_into().ok()?);
-        let mut cur_tt = g_tv[8];
+        let root_cache_key = (active_pid, ptr_target.to_string());
+        let root = if let Some(&cached_root) = ANDROID_LUA_ROOT_CACHE.lock().get(&root_cache_key) {
+            cached_root
+        } else {
+            let (_, lua_state_ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
+            let lua_state = read_u64(lua_state_ptr_addr)?;
+            if lua_state < 0x10000 {
+                return None;
+            }
+            let l_g = read_u64(lua_state + 0x18)?;
+            if l_g < 0x10000 {
+                return None;
+            }
+            // Read l_registry (+0x40) through seed (+0x60) in one round-trip.
+            let lg_slice = read_mem(l_g + 0x40, 36)?;
+            let l_reg = u64::from_le_bytes(lg_slice[0..8].try_into().ok()?) as usize;
+            let seed = u32::from_le_bytes(lg_slice[32..36].try_into().ok()?);
+            if l_reg < 0x10000 {
+                return None;
+            }
+            let reg_arr = read_u64(l_reg + 0x10)?;
+            if reg_arr < 0x10000 {
+                return None;
+            }
+            let g_tv = read_mem(reg_arr + 0x10, 16)?;
+            let g_table = u64::from_le_bytes(g_tv[0..8].try_into().ok()?) as usize;
+            let g_tt = g_tv[8];
+            let computed = CachedLuaRoot {
+                seed,
+                g_table,
+                g_tt,
+            };
+            ANDROID_LUA_ROOT_CACHE
+                .lock()
+                .insert(root_cache_key.clone(), computed);
+            computed
+        };
 
-        for seg in path_segs {
+        let seed = root.seed;
+        let mut cur_val = root.g_table as u64;
+        let mut cur_tt = root.g_tt;
+        let mut hops: Vec<CachedLuaHop> = Vec::with_capacity(path_segs.len());
+        let mut last_leaf: Option<CachedLuaLeaf> = None;
+
+        for (seg_idx, seg) in path_segs.iter().enumerate() {
+            let is_last = seg_idx + 1 == path_segs.len();
             if (cur_tt & 0x0f) != 5 || cur_val < 0x10000 {
                 return None;
             }
-            let hdr = read_mem(cur_val as usize, 32)?;
+            let table_addr = cur_val as usize;
+            let Some(hdr) = read_mem(table_addr, 32) else {
+                if table_addr == root.g_table {
+                    ANDROID_LUA_ROOT_CACHE.lock().remove(&root_cache_key);
+                    ANDROID_LUA_PATH_CACHE.lock().remove(&path_cache_key);
+                }
+                return None;
+            };
             let lsizenode = hdr[11];
             let alimit = u32::from_le_bytes(hdr[12..16].try_into().ok()?);
             let arr_ptr = u64::from_le_bytes(hdr[16..24].try_into().ok()?) as usize;
             let node_ptr = u64::from_le_bytes(hdr[24..32].try_into().ok()?) as usize;
 
             if seg == "#" {
-                if alimit == 0 || arr_ptr < 0x10000 {
-                    return Some(0.0);
-                }
-                let cap = (alimit as usize).min(4096);
-                let arr_bytes = read_mem(arr_ptr, cap * 16)?;
-                let mut count = 0usize;
-                for i in 0..cap {
-                    if (arr_bytes[i * 16 + 8] & 0x0f) == 0 {
-                        break;
-                    }
-                    count += 1;
+                let count = if alimit == 0 || arr_ptr < 0x10000 {
+                    0usize
+                } else {
+                    let cap = (alimit as usize).min(4096);
+                    let arr_bytes = read_mem(arr_ptr, cap * 16)?;
+                    count_lua_array_prefix(&arr_bytes).0
+                };
+                if is_last {
+                    ANDROID_LUA_PATH_CACHE.lock().insert(
+                        path_cache_key,
+                        CachedLuaPath {
+                            hops,
+                            leaf: CachedLuaLeaf::ArrayLen {
+                                table_addr,
+                                alimit,
+                                arr_ptr,
+                            },
+                        },
+                    );
                 }
                 return Some(count as f64);
             }
 
             if let Ok(ik) = seg.parse::<i64>() {
                 if ik >= 1 && (ik as u64) <= alimit as u64 && arr_ptr >= 0x10000 {
-                    let tv = read_mem(arr_ptr + ((ik - 1) as usize) * 16, 16)?;
-                    cur_val = u64::from_le_bytes(tv[0..8].try_into().ok()?);
-                    cur_tt = tv[8];
+                    let slot_addr = arr_ptr + ((ik - 1) as usize) * 16;
+                    let tv = read_mem(slot_addr, 16)?;
+                    let v = u64::from_le_bytes(tv[0..8].try_into().ok()?);
+                    let t = tv[8];
+                    if is_last {
+                        last_leaf = Some(CachedLuaLeaf::ArraySlot { addr: slot_addr });
+                    } else {
+                        hops.push(CachedLuaHop {
+                            addr: slot_addr,
+                            len: 16,
+                            expected_ktt: 0,
+                            expected_kval: 0,
+                            expected_vtt: t,
+                            expected_val: v,
+                        });
+                    }
+                    cur_val = v;
+                    cur_tt = t;
                     continue;
                 }
                 if lsizenode > 16 || node_ptr < 0x10000 {
@@ -34726,13 +35050,30 @@ mod windows_overlay {
                         && u64::from_le_bytes(nb[off + 16..off + 24].try_into().ok()?) == target
                     {
                         found = Some((
+                            node_ptr + off,
                             u64::from_le_bytes(nb[off..off + 8].try_into().ok()?),
                             nb[off + 8],
                         ));
                         break;
                     }
                 }
-                let (v, t) = found?;
+                let (node_addr, v, t) = found?;
+                if is_last {
+                    last_leaf = Some(CachedLuaLeaf::Node {
+                        addr: node_addr,
+                        expected_ktt: 0x03,
+                        expected_kval: target,
+                    });
+                } else {
+                    hops.push(CachedLuaHop {
+                        addr: node_addr,
+                        len: 24,
+                        expected_ktt: 0x03,
+                        expected_kval: target,
+                        expected_vtt: t,
+                        expected_val: v,
+                    });
+                }
                 cur_val = v;
                 cur_tt = t;
                 continue;
@@ -34746,7 +35087,8 @@ mod windows_overlay {
             let mut idx = (lua54_short_hash(kb, seed) as usize) & (nsize - 1);
             let mut matched = None;
             for _ in 0..32 {
-                let nb = read_mem(node_ptr + idx * 24, 24)?;
+                let node_addr = node_ptr + idx * 24;
+                let nb = read_mem(node_addr, 24)?;
                 let val = u64::from_le_bytes(nb[0..8].try_into().ok()?);
                 let vtt = nb[8];
                 let ktt = nb[9];
@@ -34771,7 +35113,7 @@ mod windows_overlay {
                         false
                     };
                     if eq {
-                        matched = Some((val, vtt));
+                        matched = Some((node_addr, ktt, kval as u64, val, vtt));
                         break;
                     }
                 }
@@ -34784,20 +35126,33 @@ mod windows_overlay {
                 }
                 idx = next_idx as usize;
             }
-            let (v, t) = matched?;
+            let (node_addr, ktt, kval, v, t) = matched?;
+            if is_last {
+                last_leaf = Some(CachedLuaLeaf::Node {
+                    addr: node_addr,
+                    expected_ktt: ktt,
+                    expected_kval: kval,
+                });
+            } else {
+                hops.push(CachedLuaHop {
+                    addr: node_addr,
+                    len: 24,
+                    expected_ktt: ktt,
+                    expected_kval: kval,
+                    expected_vtt: t,
+                    expected_val: v,
+                });
+            }
             cur_val = v;
             cur_tt = t;
         }
 
-        match cur_tt & 0x0f {
-            1 => Some(if cur_tt == 0x11 { 1.0 } else { 0.0 }),
-            3 => match cur_tt {
-                0x03 => Some((cur_val as i64) as f64),
-                0x13 => Some(f64::from_bits(cur_val)),
-                _ => None,
-            },
-            _ => None,
+        if let Some(leaf) = last_leaf {
+            ANDROID_LUA_PATH_CACHE
+                .lock()
+                .insert(path_cache_key, CachedLuaPath { hops, leaf });
         }
+        decode_lua_tvalue_number(cur_tt, cur_val)
     }
 
     fn resolve_android_module_gva_opt(

@@ -203,6 +203,68 @@ pub(crate) fn aob_matches_bytes(aob_signature: &str, bytes: &[u8]) -> bool {
     })
 }
 
+const MN_WATCH_MAX_READ_BYTES: usize = 512;
+
+fn parse_batch_read_output(out: &str, reqs: &[(usize, usize)]) -> Vec<Option<Vec<u8>>> {
+    let mut results = vec![None; reqs.len()];
+    let mut cur_idx: Option<usize> = None;
+    for raw_line in out.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("__R")
+            && let Ok(idx) = rest.parse::<usize>()
+            && idx < reqs.len()
+        {
+            cur_idx = Some(idx);
+            continue;
+        }
+        if let Some(idx) = cur_idx
+            && let Some(hex) = line.strip_prefix("BYTES ")
+            && let Some(bytes) = parse_hex_bytes(hex)
+        {
+            let expected = reqs[idx].1;
+            if bytes.len() >= expected {
+                results[idx] = Some(bytes[..expected].to_vec());
+            }
+            cur_idx = None;
+        }
+    }
+    results
+}
+
+/// Reads multiple small (`<= 512` bytes) guest ranges in one ADB shell invocation.
+pub fn read_guest_memory_batch(
+    adb_path: &Path,
+    adb_target: &str,
+    android_pid: u32,
+    reqs: &[(usize, usize)],
+) -> Option<Vec<Option<Vec<u8>>>> {
+    if reqs.is_empty() {
+        return Some(Vec::new());
+    }
+    ensure_mn_watch_deployed(adb_path, adb_target).ok()?;
+    let cmd = reqs
+        .iter()
+        .enumerate()
+        .map(|(i, &(gva, len))| {
+            let capped = len.clamp(1, MN_WATCH_MAX_READ_BYTES);
+            format!("echo __R{i}; {REMOTE_MN_WATCH} read {android_pid} 0x{gva:x} {capped}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let out = match adb_shell_root(adb_path, adb_target, &cmd) {
+        Ok(o) => o,
+        Err(_) => {
+            deployed_targets().lock().remove(adb_target);
+            return None;
+        }
+    };
+    if out.contains("not found") || out.contains("No such file") {
+        deployed_targets().lock().remove(adb_target);
+        return None;
+    }
+    Some(parse_batch_read_output(&out, reqs))
+}
+
 /// Reads guest process bytes via `mn_watch read` (`process_vm_readv` / `/proc/<pid>/mem`).
 pub fn read_guest_memory_bytes(
     adb_path: &Path,
@@ -213,6 +275,21 @@ pub fn read_guest_memory_bytes(
 ) -> Option<Vec<u8>> {
     if len == 0 || gva == 0 {
         return None;
+    }
+    if len > MN_WATCH_MAX_READ_BYTES {
+        let mut chunks = Vec::new();
+        let mut off = 0usize;
+        while off < len {
+            let chunk_len = (len - off).min(MN_WATCH_MAX_READ_BYTES);
+            chunks.push((gva + off, chunk_len));
+            off += chunk_len;
+        }
+        let batch = read_guest_memory_batch(adb_path, adb_target, android_pid, &chunks)?;
+        let mut joined = Vec::with_capacity(len);
+        for part in batch {
+            joined.extend_from_slice(&part?);
+        }
+        return Some(joined);
     }
     ensure_mn_watch_deployed(adb_path, adb_target).ok()?;
     let cmd = format!("{REMOTE_MN_WATCH} read {android_pid} 0x{gva:x} {len}");
@@ -231,6 +308,7 @@ pub fn read_guest_memory_bytes(
         .find_map(|l| l.trim().strip_prefix("BYTES "))
         .and_then(parse_hex_bytes)
         .filter(|b| b.len() >= len)
+        .map(|b| b[..len].to_vec())
 }
 
 /// Translates an Android guest virtual address (GVA) to a readable Windows host address (HVA)
@@ -1134,5 +1212,15 @@ mod tests {
         assert!(!aob_matches_bytes("C5 FA 6F 0D ?? 90", &bytes));
         assert!(!aob_matches_bytes("C5 FA 6F 0C 1A 90 00", &bytes));
         assert_eq!(aob_signature_byte_len("C5 FA ?? 0C"), 4);
+    }
+
+    #[test]
+    fn test_parse_batch_read_output_handles_missing_slots() {
+        let reqs = [(0x1000, 4), (0x2000, 8), (0x3000, 4)];
+        let out = "__R0\nBYTES 01020304\n__R1\nERR read failed\n__R2\nBYTES aabbccdd\n";
+        let parsed = parse_batch_read_output(out, &reqs);
+        assert_eq!(parsed[0].as_deref(), Some(&[1, 2, 3, 4][..]));
+        assert_eq!(parsed[1], None);
+        assert_eq!(parsed[2].as_deref(), Some(&[0xaa, 0xbb, 0xcc, 0xdd][..]));
     }
 }
