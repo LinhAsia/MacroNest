@@ -33832,17 +33832,8 @@ mod windows_overlay {
             )
             .map(|address| (pid, address));
         }
-        if let Some((module, offset)) = parse_android_module_offset(clean) {
-            let (android_pid, adb_path, adb_target, _) =
-                ensure_android_bridge_context_for_macro(pid.unwrap_or(0), true)?;
-            let addr = resolve_android_module_gva_opt(
-                &adb_path,
-                &adb_target,
-                android_pid,
-                module,
-                offset,
-            )?;
-            return Some((0, addr));
+        if let Some(target) = resolve_android_memory_target(pid, &text, clean) {
+            return Some(target);
         }
         let pid = pid?;
         if let Some(open) = text.rfind('[')
@@ -34538,6 +34529,67 @@ mod windows_overlay {
             .unwrap_or(off_str);
         let offset = usize::from_str_radix(hex, 16).ok()?;
         Some((module, offset))
+    }
+
+    pub(crate) fn parse_android_pointer_target(text: &str) -> Option<(&str, usize, Vec<isize>)> {
+        let trimmed = text.trim();
+        if let Some(open) = trimmed.rfind('[')
+            && let Some(close_rel) = trimmed[open + 1..].find(']')
+        {
+            let close = open + 1 + close_rel;
+            let root = trimmed[..open].trim();
+            let (module, offset) = parse_android_module_offset(root)?;
+            let mut offsets = parse_pointer_offsets(&trimmed[open + 1..close])?;
+            let trailing = trimmed[close + 1..].trim();
+            if !trailing.is_empty() {
+                let compact = trailing.replace([' ', '_'], "");
+                if !compact.starts_with(['+', '-']) {
+                    return None;
+                }
+                let last = offsets.last_mut()?;
+                *last = apply_offset_math_signed(*last, &compact)?;
+            }
+            return Some((module, offset, offsets));
+        }
+        let (module, offset) = parse_android_module_offset(trimmed)?;
+        Some((module, offset, Vec::new()))
+    }
+
+    fn resolve_android_memory_target(
+        pid: Option<u32>,
+        text: &str,
+        clean: &str,
+    ) -> Option<(u32, usize)> {
+        let (module, offset, offsets) = parse_android_pointer_target(text)
+            .or_else(|| parse_android_pointer_target(clean))?;
+        let (android_pid, adb_path, adb_target, _) =
+            ensure_android_bridge_context_for_macro(pid.unwrap_or(0), true)?;
+        let mut addr = resolve_android_module_gva_opt(
+            &adb_path,
+            &adb_target,
+            android_pid,
+            module,
+            offset,
+        )?;
+        let active_pid = ANDROID_BRIDGE_CONTEXT
+            .lock()
+            .selected_pid
+            .unwrap_or(android_pid);
+        for off in offsets {
+            let ptr_bytes = crate::android_perf_watch::read_guest_memory_bytes(
+                &adb_path,
+                &adb_target,
+                active_pid,
+                addr,
+                8,
+            )?;
+            let raw_ptr = u64::from_le_bytes(ptr_bytes.try_into().ok()?) as usize;
+            if raw_ptr < 0x1000 {
+                return None;
+            }
+            addr = raw_ptr.checked_add_signed(off)?;
+        }
+        Some((0, addr))
     }
 
     fn resolve_android_module_gva_opt(
@@ -43687,6 +43739,14 @@ mod tests {
         assert_eq!(
             super::windows_overlay::parse_android_module_offset("neox_engine.dll+0x10"),
             None
+        );
+        assert_eq!(
+            super::windows_overlay::parse_android_pointer_target("Android::libunity.so+0x129FDC0 [FC]"),
+            Some(("Android::libunity.so", 0x129FDC0, vec![0xFC]))
+        );
+        assert_eq!(
+            super::windows_overlay::parse_android_pointer_target("Android::libil2cpp.so+0x30649F8"),
+            Some(("Android::libil2cpp.so", 0x30649F8, vec![]))
         );
     }
 }
