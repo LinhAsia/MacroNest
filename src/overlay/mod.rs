@@ -34652,6 +34652,35 @@ mod windows_overlay {
         Some((0, addr))
     }
 
+    /// Splits `<global.path>` on `.` outside `[...]` brackets so `[sub.lua.path]` keys stay intact.
+    fn split_lua_path_segments(lua_path: &str) -> Option<Vec<String>> {
+        let mut segs = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in lua_path.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.checked_sub(1)?,
+                '.' if depth == 0 => {
+                    let s = lua_path[start..idx].trim();
+                    if !s.is_empty() {
+                        segs.push(s.to_string());
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let tail = lua_path[start..].trim();
+        if !tail.is_empty() {
+            segs.push(tail.to_string());
+        }
+        (!segs.is_empty()).then_some(segs)
+    }
+
     /// Parses `AndroidLua::<module+offset [ptrs]> | <global.path.#>`.
     pub(crate) fn parse_android_lua_target(text: &str) -> Option<(String, Vec<String>)> {
         let trimmed = text.trim();
@@ -34663,14 +34692,7 @@ mod windows_overlay {
         let (ptr_part, lua_path) = rest.split_once('|')?;
         let ptr_target = format!("Android::{}", ptr_part.trim());
         parse_android_pointer_target(&ptr_target)?;
-        let segs: Vec<String> = lua_path
-            .split('.')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if segs.is_empty() {
-            return None;
-        }
+        let segs = split_lua_path_segments(lua_path)?;
         Some((ptr_target, segs))
     }
 
@@ -35067,12 +35089,12 @@ mod windows_overlay {
                 ensure_android_bridge_context_for_macro(host_pid, false)?;
             (apid, apath, atarget, delta, Some(ptr_addr))
         };
-        let active_pid = ANDROID_BRIDGE_CONTEXT
+        let mut active_pid = ANDROID_BRIDGE_CONTEXT
             .lock()
             .selected_pid
             .unwrap_or(android_pid);
 
-        let path_cache_key = (
+        let mut path_cache_key = (
             active_pid,
             format!("{ptr_target}|{}", path_segs.join(".")),
         );
@@ -35110,6 +35132,27 @@ mod windows_overlay {
             }
         }
 
+        let mut root_cache_key = (active_pid, ptr_target.to_string());
+        let cached_root = { ANDROID_LUA_ROOT_CACHE.lock().get(&root_cache_key).copied() };
+        let pre_ptr = if cached_root.is_some() {
+            None
+        } else {
+            let ptr_addr = match pre_resolved_ptr_addr {
+                Some(addr) => addr,
+                None => resolve_android_memory_target(pid, ptr_target, ptr_target)?.1,
+            };
+            // Re-read selected_pid because module lookup may switch to the owning app PID.
+            active_pid = ANDROID_BRIDGE_CONTEXT
+                .lock()
+                .selected_pid
+                .unwrap_or(active_pid);
+            root_cache_key = (active_pid, ptr_target.to_string());
+            path_cache_key = (
+                active_pid,
+                format!("{ptr_target}|{}", path_segs.join(".")),
+            );
+            Some(ptr_addr)
+        };
         let read_mem = |addr: usize, len: usize| -> Option<Vec<u8>> {
             read_lua_guest_mem(
                 host_pid,
@@ -35126,15 +35169,10 @@ mod windows_overlay {
             Some(u64::from_le_bytes(b.try_into().ok()?) as usize)
         };
 
-        let root_cache_key = (active_pid, ptr_target.to_string());
-        let cached_root = { ANDROID_LUA_ROOT_CACHE.lock().get(&root_cache_key).copied() };
         let root = if let Some(cached_root) = cached_root {
             cached_root
         } else {
-            let lua_state_ptr_addr = match pre_resolved_ptr_addr {
-                Some(addr) => addr,
-                None => resolve_android_memory_target(pid, ptr_target, ptr_target)?.1,
-            };
+            let lua_state_ptr_addr = pre_ptr?;
             let lua_state = read_u64(lua_state_ptr_addr)?;
             if lua_state < 0x10000 {
                 ANDROID_MODULE_BASE_CACHE
@@ -35172,207 +35210,302 @@ mod windows_overlay {
         };
 
         let seed = root.seed;
-        let mut cur_val = root.g_table as u64;
-        let mut cur_tt = root.g_tt;
+        let walk_table_node = |node_ptr: usize, nsize: usize, pred_tt: u8, pred_val: u64| -> Option<(usize, u8, u64, u64, u8)> {
+            let nb = read_mem(node_ptr, nsize * 24)?;
+            for i in 0..nsize {
+                let off = i * 24;
+                if (nb[off + 9] & 0x0f) == (pred_tt & 0x0f)
+                    && u64::from_le_bytes(nb[off + 16..off + 24].try_into().ok()?) == pred_val
+                {
+                    return Some((
+                        node_ptr + off,
+                        nb[off + 9],
+                        pred_val,
+                        u64::from_le_bytes(nb[off..off + 8].try_into().ok()?),
+                        nb[off + 8],
+                    ));
+                }
+            }
+            None
+        };
+
         let mut hops: Vec<CachedLuaHop> = Vec::with_capacity(path_segs.len());
         let mut last_leaf: Option<CachedLuaLeaf> = None;
         let mut leaf_write: Option<(usize, [u8; 9])> = None;
 
-        for (seg_idx, seg) in path_segs.iter().enumerate() {
-            let is_last = seg_idx + 1 == path_segs.len();
-            if (cur_tt & 0x0f) != 5 || cur_val < 0x10000 {
-                return None;
-            }
-            let table_addr = cur_val as usize;
-            let Some(hdr) = read_mem(table_addr, 32) else {
-                if table_addr == root.g_table {
-                    ANDROID_LUA_ROOT_CACHE.lock().remove(&root_cache_key);
-                    ANDROID_LUA_PATH_CACHE.lock().remove(&path_cache_key);
+        // Walk Lua segments; bracket `[sub.path]` resolves a Lua table/pointer key once from `_G`.
+        let mut resolve_chain = |segs: &[String], record_cache: bool| -> Option<(u64, u8)> {
+            let mut cur_val = root.g_table as u64;
+            let mut cur_tt = root.g_tt;
+            for (seg_idx, seg) in segs.iter().enumerate() {
+                let is_last = seg_idx + 1 == segs.len();
+                if (cur_tt & 0x0f) != 5 || cur_val < 0x10000 {
+                    return None;
                 }
-                return None;
-            };
-            let lsizenode = hdr[11];
-            let alimit = u32::from_le_bytes(hdr[12..16].try_into().ok()?);
-            let arr_ptr = u64::from_le_bytes(hdr[16..24].try_into().ok()?) as usize;
-            let node_ptr = u64::from_le_bytes(hdr[24..32].try_into().ok()?) as usize;
-
-            if seg == "#" {
-                let count = if alimit == 0 || arr_ptr < 0x10000 {
-                    0usize
-                } else {
-                    let cap = (alimit as usize).min(4096);
-                    let arr_bytes = read_mem(arr_ptr, cap * 16)?;
-                    count_lua_array_prefix(&arr_bytes).0
+                let table_addr = cur_val as usize;
+                let Some(hdr) = read_mem(table_addr, 32) else {
+                    if table_addr == root.g_table {
+                        ANDROID_LUA_ROOT_CACHE.lock().remove(&root_cache_key);
+                        ANDROID_LUA_PATH_CACHE.lock().remove(&path_cache_key);
+                    }
+                    return None;
                 };
-                if is_last {
-                    ANDROID_LUA_PATH_CACHE.lock().insert(
-                        path_cache_key,
-                        CachedLuaPath {
-                            hops,
-                            leaf: CachedLuaLeaf::ArrayLen {
-                                table_addr,
-                                alimit,
-                                arr_ptr,
-                            },
-                        },
-                    );
-                }
-                return Some(count as f64);
-            }
+                let lsizenode = hdr[11];
+                let alimit = u32::from_le_bytes(hdr[12..16].try_into().ok()?);
+                let arr_ptr = u64::from_le_bytes(hdr[16..24].try_into().ok()?) as usize;
+                let node_ptr = u64::from_le_bytes(hdr[24..32].try_into().ok()?) as usize;
 
-            if let Ok(ik) = seg.parse::<i64>() {
-                if ik >= 1 && (ik as u64) <= alimit as u64 && arr_ptr >= 0x10000 {
-                    let slot_addr = arr_ptr + ((ik - 1) as usize) * 16;
-                    let tv = read_mem(slot_addr, 16)?;
-                    let v = u64::from_le_bytes(tv[0..8].try_into().ok()?);
-                    let t = tv[8];
-                    if is_last {
-                        let raw9: [u8; 9] = tv[0..9].try_into().ok()?;
-                        leaf_write = Some((slot_addr, raw9));
-                        last_leaf = Some(CachedLuaLeaf::ArraySlot { addr: slot_addr });
+                if seg == "#" {
+                    let count = if alimit == 0 || arr_ptr < 0x10000 {
+                        0usize
                     } else {
-                        hops.push(CachedLuaHop {
-                            addr: slot_addr,
-                            len: 16,
-                            expected_ktt: 0,
-                            expected_kval: 0,
-                            expected_vtt: t,
-                            expected_val: v,
+                        let cap = (alimit as usize).min(4096);
+                        let arr_bytes = read_mem(arr_ptr, cap * 16)?;
+                        count_lua_array_prefix(&arr_bytes).0
+                    };
+                    if record_cache && is_last {
+                        last_leaf = Some(CachedLuaLeaf::ArrayLen {
+                            table_addr,
+                            alimit,
+                            arr_ptr,
                         });
+                    }
+                    return Some((count as u64, 0x03));
+                }
+
+                if let Some(inner) = seg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    if lsizenode > 16 || node_ptr < 0x10000 {
+                        return None;
+                    }
+                    let key_segs = split_lua_path_segments(inner)?;
+                    // Iterative stack walk (single-level nesting avoids recursive closure capture)
+                    let mut kv_cur = root.g_table as u64;
+                    let mut kt_cur = root.g_tt;
+                    for kseg in &key_segs {
+                        if (kt_cur & 0x0f) != 5 || kv_cur < 0x10000 {
+                            return None;
+                        }
+                        let kh = read_mem(kv_cur as usize, 32)?;
+                        let kls = kh[11];
+                        let k_np = u64::from_le_bytes(kh[24..32].try_into().ok()?) as usize;
+                        if kls > 20 || k_np < 0x10000 {
+                            return None;
+                        }
+                        let kns = 1usize << kls;
+                        let kb = kseg.as_bytes();
+                        let mut kidx = (lua54_short_hash(kb, seed) as usize) & (kns - 1);
+                        let mut kfound = None;
+                        for _ in 0..32 {
+                            let kn = read_mem(k_np + kidx * 24, 24)?;
+                            let kval_p = u64::from_le_bytes(kn[16..24].try_into().ok()?) as usize;
+                            let nxt = i32::from_le_bytes(kn[12..16].try_into().ok()?);
+                            if (kn[9] & 0x0f) == 4 && kval_p >= 0x10000 {
+                                let ts = read_mem(kval_p, 64)?;
+                                let slen = if ts[8] == 0x04 {
+                                    ts[11] as usize
+                                } else {
+                                    u64::from_le_bytes(ts[16..24].try_into().ok()?) as usize
+                                };
+                                let eq = slen == kb.len()
+                                    && if slen <= 40 {
+                                        &ts[24..24 + slen] == kb
+                                    } else if slen <= 256 {
+                                        read_mem(kval_p + 24, slen).as_deref() == Some(kb)
+                                    } else {
+                                        false
+                                    };
+                                if eq {
+                                    kfound = Some((u64::from_le_bytes(kn[0..8].try_into().ok()?), kn[8]));
+                                    break;
+                                }
+                            }
+                            if nxt == 0 {
+                                break;
+                            }
+                            let next_idx = kidx as isize + nxt as isize;
+                            if next_idx < 0 || next_idx as usize >= kns {
+                                break;
+                            }
+                            kidx = next_idx as usize;
+                        }
+                        let (nv, nt) = kfound?;
+                        kv_cur = nv;
+                        kt_cur = nt;
+                    }
+                    let nsize = 1usize << lsizenode;
+                    let (node_addr, ktt, kval, v, t) = walk_table_node(node_ptr, nsize, kt_cur, kv_cur)?;
+                    if record_cache {
+                        if is_last {
+                            let mut raw9 = [0u8; 9];
+                            raw9[0..8].copy_from_slice(&v.to_le_bytes());
+                            raw9[8] = t;
+                            leaf_write = Some((node_addr, raw9));
+                            last_leaf = Some(CachedLuaLeaf::Node {
+                                addr: node_addr,
+                                expected_ktt: ktt,
+                                expected_kval: kval,
+                            });
+                        } else {
+                            hops.push(CachedLuaHop {
+                                addr: node_addr,
+                                len: 24,
+                                expected_ktt: ktt,
+                                expected_kval: kval,
+                                expected_vtt: t,
+                                expected_val: v,
+                            });
+                        }
                     }
                     cur_val = v;
                     cur_tt = t;
                     continue;
                 }
-                if lsizenode > 16 || node_ptr < 0x10000 {
+
+                if let Ok(ik) = seg.parse::<i64>() {
+                    if ik >= 1 && (ik as u64) <= alimit as u64 && arr_ptr >= 0x10000 {
+                        let slot_addr = arr_ptr + ((ik - 1) as usize) * 16;
+                        let tv = read_mem(slot_addr, 16)?;
+                        let v = u64::from_le_bytes(tv[0..8].try_into().ok()?);
+                        let t = tv[8];
+                        if record_cache {
+                            if is_last {
+                                let raw9: [u8; 9] = tv[0..9].try_into().ok()?;
+                                leaf_write = Some((slot_addr, raw9));
+                                last_leaf = Some(CachedLuaLeaf::ArraySlot { addr: slot_addr });
+                            } else {
+                                hops.push(CachedLuaHop {
+                                    addr: slot_addr,
+                                    len: 16,
+                                    expected_ktt: 0,
+                                    expected_kval: 0,
+                                    expected_vtt: t,
+                                    expected_val: v,
+                                });
+                            }
+                        }
+                        cur_val = v;
+                        cur_tt = t;
+                        continue;
+                    }
+                    if lsizenode > 16 || node_ptr < 0x10000 {
+                        return None;
+                    }
+                    let nsize = 1usize << lsizenode;
+                    let (node_addr, ktt, kval, v, t) = walk_table_node(node_ptr, nsize, 0x03, ik as u64)?;
+                    if record_cache {
+                        if is_last {
+                            let mut raw9 = [0u8; 9];
+                            raw9[0..8].copy_from_slice(&v.to_le_bytes());
+                            raw9[8] = t;
+                            leaf_write = Some((node_addr, raw9));
+                            last_leaf = Some(CachedLuaLeaf::Node {
+                                addr: node_addr,
+                                expected_ktt: ktt,
+                                expected_kval: kval,
+                            });
+                        } else {
+                            hops.push(CachedLuaHop {
+                                addr: node_addr,
+                                len: 24,
+                                expected_ktt: ktt,
+                                expected_kval: kval,
+                                expected_vtt: t,
+                                expected_val: v,
+                            });
+                        }
+                    }
+                    cur_val = v;
+                    cur_tt = t;
+                    continue;
+                }
+
+                if lsizenode > 20 || node_ptr < 0x10000 {
                     return None;
                 }
                 let nsize = 1usize << lsizenode;
-                let nb = read_mem(node_ptr, nsize * 24)?;
-                let target = ik as u64;
-                let mut found = None;
-                for i in 0..nsize {
-                    let off = i * 24;
-                    if nb[off + 9] == 0x03
-                        && u64::from_le_bytes(nb[off + 16..off + 24].try_into().ok()?) == target
-                    {
-                        found = Some((
-                            node_ptr + off,
-                            u64::from_le_bytes(nb[off..off + 8].try_into().ok()?),
-                            nb[off + 8],
-                        ));
+                let kb = seg.as_bytes();
+                let mut idx = (lua54_short_hash(kb, seed) as usize) & (nsize - 1);
+                let whole_nodes = if nsize <= 16 {
+                    read_mem(node_ptr, nsize * 24)
+                } else {
+                    None
+                };
+                let mut matched = None;
+                for _ in 0..32 {
+                    let node_addr = node_ptr + idx * 24;
+                    let fetched;
+                    let nb: &[u8] = if let Some(ref all) = whole_nodes {
+                        &all[idx * 24..(idx + 1) * 24]
+                    } else {
+                        fetched = read_mem(node_addr, 24)?;
+                        &fetched
+                    };
+                    let val = u64::from_le_bytes(nb[0..8].try_into().ok()?);
+                    let vtt = nb[8];
+                    let ktt = nb[9];
+                    let nxt = i32::from_le_bytes(nb[12..16].try_into().ok()?);
+                    let kval = u64::from_le_bytes(nb[16..24].try_into().ok()?) as usize;
+                    if (ktt & 0x0f) == 4 && kval >= 0x10000 {
+                        let ts = read_mem(kval, 64)?;
+                        let slen = if ts[8] == 0x04 {
+                            ts[11] as usize
+                        } else {
+                            u64::from_le_bytes(ts[16..24].try_into().ok()?) as usize
+                        };
+                        let eq = if slen == kb.len() {
+                            if slen <= 40 {
+                                &ts[24..24 + slen] == kb
+                            } else if slen <= 256 {
+                                read_mem(kval + 24, slen).as_deref() == Some(kb)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if eq {
+                            matched = Some((node_addr, ktt, kval as u64, val, vtt));
+                            break;
+                        }
+                    }
+                    if nxt == 0 {
                         break;
                     }
+                    let next_idx = idx as isize + nxt as isize;
+                    if next_idx < 0 || next_idx as usize >= nsize {
+                        break;
+                    }
+                    idx = next_idx as usize;
                 }
-                let (node_addr, v, t) = found?;
-                if is_last {
-                    let mut raw9 = [0u8; 9];
-                    raw9[0..8].copy_from_slice(&v.to_le_bytes());
-                    raw9[8] = t;
-                    leaf_write = Some((node_addr, raw9));
-                    last_leaf = Some(CachedLuaLeaf::Node {
-                        addr: node_addr,
-                        expected_ktt: 0x03,
-                        expected_kval: target,
-                    });
-                } else {
-                    hops.push(CachedLuaHop {
-                        addr: node_addr,
-                        len: 24,
-                        expected_ktt: 0x03,
-                        expected_kval: target,
-                        expected_vtt: t,
-                        expected_val: v,
-                    });
+                let (node_addr, ktt, kval, v, t) = matched?;
+                if record_cache {
+                    if is_last {
+                        let mut raw9 = [0u8; 9];
+                        raw9[0..8].copy_from_slice(&v.to_le_bytes());
+                        raw9[8] = t;
+                        leaf_write = Some((node_addr, raw9));
+                        last_leaf = Some(CachedLuaLeaf::Node {
+                            addr: node_addr,
+                            expected_ktt: ktt,
+                            expected_kval: kval,
+                        });
+                    } else {
+                        hops.push(CachedLuaHop {
+                            addr: node_addr,
+                            len: 24,
+                            expected_ktt: ktt,
+                            expected_kval: kval,
+                            expected_vtt: t,
+                            expected_val: v,
+                        });
+                    }
                 }
                 cur_val = v;
                 cur_tt = t;
-                continue;
             }
-
-            if lsizenode > 20 || node_ptr < 0x10000 {
-                return None;
-            }
-            let nsize = 1usize << lsizenode;
-            let kb = seg.as_bytes();
-            let mut idx = (lua54_short_hash(kb, seed) as usize) & (nsize - 1);
-            // Small hash tables (<= 16 nodes = 384B) fit in a single mn_watch read.
-            let whole_nodes = if nsize <= 16 {
-                read_mem(node_ptr, nsize * 24)
-            } else {
-                None
-            };
-            let mut matched = None;
-            for _ in 0..32 {
-                let node_addr = node_ptr + idx * 24;
-                let fetched;
-                let nb: &[u8] = if let Some(ref all) = whole_nodes {
-                    &all[idx * 24..(idx + 1) * 24]
-                } else {
-                    fetched = read_mem(node_addr, 24)?;
-                    &fetched
-                };
-                let val = u64::from_le_bytes(nb[0..8].try_into().ok()?);
-                let vtt = nb[8];
-                let ktt = nb[9];
-                let nxt = i32::from_le_bytes(nb[12..16].try_into().ok()?);
-                let kval = u64::from_le_bytes(nb[16..24].try_into().ok()?) as usize;
-                if (ktt & 0x0f) == 4 && kval >= 0x10000 {
-                    let ts = read_mem(kval, 64)?;
-                    let slen = if ts[8] == 0x04 {
-                        ts[11] as usize
-                    } else {
-                        u64::from_le_bytes(ts[16..24].try_into().ok()?) as usize
-                    };
-                    let eq = if slen == kb.len() {
-                        if slen <= 40 {
-                            &ts[24..24 + slen] == kb
-                        } else if slen <= 256 {
-                            read_mem(kval + 24, slen).as_deref() == Some(kb)
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if eq {
-                        matched = Some((node_addr, ktt, kval as u64, val, vtt));
-                        break;
-                    }
-                }
-                if nxt == 0 {
-                    break;
-                }
-                let next_idx = idx as isize + nxt as isize;
-                if next_idx < 0 || next_idx as usize >= nsize {
-                    break;
-                }
-                idx = next_idx as usize;
-            }
-            let (node_addr, ktt, kval, v, t) = matched?;
-            if is_last {
-                let mut raw9 = [0u8; 9];
-                raw9[0..8].copy_from_slice(&v.to_le_bytes());
-                raw9[8] = t;
-                leaf_write = Some((node_addr, raw9));
-                last_leaf = Some(CachedLuaLeaf::Node {
-                    addr: node_addr,
-                    expected_ktt: ktt,
-                    expected_kval: kval,
-                });
-            } else {
-                hops.push(CachedLuaHop {
-                    addr: node_addr,
-                    len: 24,
-                    expected_ktt: ktt,
-                    expected_kval: kval,
-                    expected_vtt: t,
-                    expected_val: v,
-                });
-            }
-            cur_val = v;
-            cur_tt = t;
-        }
+            Some((cur_val, cur_tt))
+        };
+        let (cur_val, cur_tt) = resolve_chain(path_segs, true)?;
 
         if let Some(leaf) = last_leaf {
             ANDROID_LUA_PATH_CACHE
@@ -40921,22 +41054,6 @@ mod windows_overlay {
             .collect::<Vec<_>>()
     }
 
-    fn geometry_shape_refresh_interval(shape: &GeometryRenderShape) -> Duration {
-        let (left, top, right, bottom) = shape.bounds;
-        let width = (right - left).max(1) as i64;
-        let height = (bottom - top).max(1) as i64;
-        let area = width.saturating_mul(height);
-        if area > 600_000 {
-            Duration::from_millis(66)
-        } else if area > 300_000 {
-            Duration::from_millis(50)
-        } else if area > 120_000 {
-            Duration::from_millis(33)
-        } else {
-            Duration::from_millis(16)
-        }
-    }
-
     fn resolve_variables_in_text(text: &str) -> String {
         interpolate_variables(text)
     }
@@ -42210,22 +42327,13 @@ mod windows_overlay {
             }
 
             if hook_state.geometry_overlay_dirty {
-                let now = Instant::now();
-                let refresh_interval = current_shape
-                    .as_ref()
-                    .map(geometry_shape_refresh_interval)
-                    .unwrap_or(Duration::from_millis(16));
-                should_refresh = hook_state
-                    .last_geometry_overlay_refresh_at
-                    .is_none_or(|last| now.duration_since(last) >= refresh_interval);
-                if should_refresh {
-                    hook_state.last_geometry_overlay_refresh_at = Some(now);
-                    hook_state.geometry_overlay_dirty = false;
-                }
+                should_refresh = true;
+                hook_state.last_geometry_overlay_refresh_at = Some(Instant::now());
+                hook_state.geometry_overlay_dirty = false;
             }
         }
         if should_refresh {
-            send_overlay_command(OverlayCommand::RefreshSearchAreaOverlay);
+            direct_refresh_search_area_overlay();
         }
     }
 
@@ -44721,6 +44829,36 @@ mod tests {
             gc_slot[8] = gc_tag;
             assert_eq!(encode_lua_tvalue_write(&gc_slot, 1.0, false), None);
         }
+    }
+
+    #[test]
+    fn parse_android_lua_target_supports_bracket_table_keys() {
+        use super::windows_overlay::parse_android_lua_target;
+
+        let (ptr, segs) = parse_android_lua_target(
+            "AndroidLua::libigame.so+0xAA4268 [0, 8, 8] | ed.Sys._components.[ed.CompA].1.entity._container.[ed.CompB]._pos.x",
+        )
+        .expect("parse bracket path");
+        assert_eq!(ptr, "Android::libigame.so+0xAA4268 [0, 8, 8]");
+        assert_eq!(
+            segs,
+            vec![
+                "ed",
+                "Sys",
+                "_components",
+                "[ed.CompA]",
+                "1",
+                "entity",
+                "_container",
+                "[ed.CompB]",
+                "_pos",
+                "x",
+            ]
+        );
+        assert!(parse_android_lua_target(
+            "AndroidLua::libigame.so+0xAA4268 [0, 8, 8] | ed.Sys.[unclosed.x",
+        )
+        .is_none());
     }
 }
 
