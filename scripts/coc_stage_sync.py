@@ -350,6 +350,31 @@ def main() -> int:
             sm = lua.lookup(lua.lookup(ed, "StageController")[2], "stageModel")[2]
             stage_id = i64(struct.pack("<Q", lua.lookup(sm, "_stageID")[2]))
 
+        bus_r = lua.lookup(sbc, "battleUnitSystem")
+        is_start_r = lua.lookup(bus_r[2], "isStartBattle") if bus_r and (bus_r[1] & 0x0F) == 5 else None
+        in_combat = (is_start_r and is_start_r[1] == 0x11)
+
+        vm = lua.lookup(ed, "ViewManager")[2]
+        vs = lua.lookup(vm, "_viewStack")[2]
+
+        def get_views() -> list[str]:
+            out = []
+            for _, _, _, v in lua.dump_arr(vs, 16):
+                cls = lua.lookup(v, "class")
+                if cls:
+                    cn = lua.lookup(cls[2], "__cname")
+                    if cn:
+                        s = lua.rstr(cn[2])
+                        if s:
+                            out.append(s)
+            return out
+
+        views = get_views()
+        top_view = views[-1] if views else ""
+        if top_view == "ed.BattleView" or in_combat:
+            in_combat = True
+            stage_id += 1
+
         stage_tbl = lua.lookup(lua.lookup(cm, "Stage")[2], "Table")[2]
         row_r = lua.lookup(stage_tbl, stage_id)
         if not row_r:
@@ -443,33 +468,31 @@ def main() -> int:
             writes.append((slot_addr + 8, bytes([0x00])))
         lua.sh.wm_batch(writes)
 
-        # Check top view so we refresh BattlePrepareView cleanly
-        vm = lua.lookup(ed, "ViewManager")[2]
-        vs = lua.lookup(vm, "_viewStack")[2]
-        views = []
-        for _, _, _, v in lua.dump_arr(vs, 16):
-            cls = lua.lookup(v, "class")
-            if cls:
-                cn = lua.lookup(cls[2], "__cname")
-                if cn:
-                    views.append(lua.rstr(cn[2]))
-
-        in_battle_r = lua.lookup(sbc, "inBattle")
-        in_battle = (in_battle_r and in_battle_r[1] == 0x11)
         wm_out = sh.cmd("wm size")
         wm_m = re.search(r"(\d+)x(\d+)", wm_out)
         sw, sh_px = (int(wm_m.group(1)), int(wm_m.group(2))) if wm_m else (540, 960)
         sx, sy = sw / 540.0, sh_px / 960.0
 
-        top_view = views[-1] if views else ""
-        if top_view == "ed.StageBattlePrepareView":
-            sh.cmd(f"input tap {int(50 * sx)} {int(920 * sy)}")
-            time.sleep(0.9)
-            sh.cmd(f"input tap {int(270 * sx)} {int(875 * sy)}")
-        elif top_view == "ed.WorldMapView" and not in_battle:
-            sh.cmd(f"input tap {int(270 * sx)} {int(875 * sy)}")
+        if not in_combat:
+            if top_view == "ed.StageBattlePrepareView":
+                sh.cmd(f"input tap {int(50 * sx)} {int(920 * sy)}")
+                for _ in range(20):
+                    time.sleep(0.15)
+                    cur_v = get_views()
+                    if not cur_v or cur_v[-1] != "ed.StageBattlePrepareView":
+                        break
+                sh.cmd(f"input tap {int(270 * sx)} {int(875 * sy)}")
+            elif top_view == "ed.WorldMapView":
+                sh.cmd(f"input tap {int(270 * sx)} {int(875 * sy)}")
 
-        print(f"OK stage={disp_name} ({stage_id}) applied={len(apply_units)}/{len(final_units)} view={top_view}")
+        msg = f"[{time.strftime('%H:%M:%S')}] OK stage={disp_name} ({stage_id}) combat={int(in_combat)} applied={len(apply_units)}/{len(final_units)} view={top_view}"
+        print(msg)
+        log_path = os.path.join(tempfile.gettempdir(), "coc_stage_sync.log")
+        try:
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(msg + "\n")
+        except Exception:
+            pass
         for row, col, slot_id, tid, slug in apply_units:
             print(f"  r{row}c{col} slot={slot_id:2d} tid={tid:2d} ({slug})")
         return 0
