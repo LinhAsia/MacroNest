@@ -690,6 +690,122 @@ fn probe_video_duration(ffmpeg_exe: &Path, video_path: &Path) -> Option<f64> {
     Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
 }
 
+fn trim_output_extension(input_path: &Path, target_size_mb: Option<u32>) -> String {
+    if target_size_mb.is_some() {
+        return "mp4".to_owned();
+    }
+    match input_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(ext @ ("mp4" | "mkv" | "mov" | "webm" | "avi")) => ext.to_owned(),
+        _ => "mp4".to_owned(),
+    }
+}
+
+fn build_export_trim_args(
+    input_path: &Path,
+    output_dir: &Path,
+    start_seconds: f64,
+    end_seconds: f64,
+    target_size_mb: Option<u32>,
+) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let duration = end_seconds - start_seconds;
+    if !duration.is_finite() || duration <= 0.05 {
+        return Err("Choose an end time after the start time.".to_owned());
+    }
+    let stem = input_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("video");
+    let suffix = if target_size_mb.is_some() {
+        "compressed"
+    } else {
+        "trimmed"
+    };
+    let ext = trim_output_extension(input_path, target_size_mb);
+    let output_path = unique_output_path_with_ext(output_dir, &format!("{stem}_{suffix}"), &ext);
+
+    let mut args: Vec<std::ffi::OsString> = [
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "0",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+
+    if let Some(target_size_mb) = target_size_mb {
+        // Compress re-encodes to hit target size, so use two-stage seek for frame-accurate start.
+        if start_seconds > 20.0 {
+            let coarse_seek = start_seconds - 15.0;
+            args.extend(["-ss".into(), format!("{coarse_seek:.3}").into(), "-i".into()]);
+            args.push(input_path.as_os_str().to_owned());
+            args.extend(["-ss".into(), "15.000".into()]);
+        } else {
+            args.push("-i".into());
+            args.push(input_path.as_os_str().to_owned());
+            args.extend(["-ss".into(), format!("{:.3}", start_seconds.max(0.0)).into()]);
+        }
+        let target_kbps = ((target_size_mb as f64 * 8192.0 / duration) - 96.0)
+            .round()
+            .clamp(100.0, 80_000.0) as u32;
+        args.extend([
+            "-t".into(),
+            format!("{duration:.3}").into(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "0:a?".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "ultrafast".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "96k".into(),
+            "-b:v".into(),
+            format!("{target_kbps}k").into(),
+            "-maxrate".into(),
+            format!("{target_kbps}k").into(),
+            "-bufsize".into(),
+            format!("{}k", target_kbps.saturating_mul(2)).into(),
+        ]);
+    } else {
+        // Stream copy with input seeking (-ss before -i) cuts at the nearest keyframe without re-encoding.
+        if start_seconds > 0.05 {
+            args.extend(["-ss".into(), format!("{start_seconds:.3}").into()]);
+        }
+        args.push("-i".into());
+        args.push(input_path.as_os_str().to_owned());
+        args.extend([
+            "-t".into(),
+            format!("{duration:.3}").into(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "0:a?".into(),
+            "-c".into(),
+            "copy".into(),
+        ]);
+    }
+
+    args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+    if matches!(ext.as_str(), "mp4" | "mov") {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.extend(["-progress".into(), "pipe:1".into(), "-nostats".into()]);
+    args.push(output_path.as_os_str().to_owned());
+
+    Ok((output_path, args))
+}
+
 fn export_trim(
     ffmpeg_exe: &Path,
     input_path: &Path,
@@ -702,89 +818,12 @@ fn export_trim(
         return Err("FFmpeg is not installed.".to_owned());
     }
     let duration = end_seconds - start_seconds;
-    if !duration.is_finite() || duration <= 0.05 {
-        return Err("Choose an end time after the start time.".to_owned());
-    }
+    let (output_path, args) =
+        build_export_trim_args(input_path, output_dir, start_seconds, end_seconds, target_size_mb)?;
     fs::create_dir_all(output_dir).map_err(|error| error.to_string())?;
-    let stem = input_path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("video");
-    let suffix = if target_size_mb.is_some() {
-        "compressed"
-    } else {
-        "trimmed"
-    };
-    let output_path = unique_output_path(output_dir, &format!("{stem}_{suffix}"));
     let mut command = Command::new(ffmpeg_exe);
-    command
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-threads", "0"]);
-
-    // ponytail: For long clips (> 20s), coarse seek before -i skips scanning gigabytes of data instantly,
-    // then fine seek after -i and -avoid_negative_ts make_zero ensures exact keyframe alignment and zero audio desync.
-    if start_seconds > 20.0 {
-        let coarse_seek = start_seconds - 15.0;
-        let fine_seek = 15.0;
-        command
-            .args(["-ss", &format!("{coarse_seek:.3}"), "-i"])
-            .arg(input_path)
-            .args(["-ss", &format!("{fine_seek:.3}")]);
-    } else {
-        command
-            .arg("-i")
-            .arg(input_path)
-            .args(["-ss", &format!("{:.3}", start_seconds.max(0.0))]);
-    }
-
-    command.args([
-        "-t",
-        &format!("{duration:.3}"),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a?",
-    ]);
-    if let Some(target_size_mb) = target_size_mb {
-        command.args([
-            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "96k",
-        ]);
-        let target_kbps = ((target_size_mb as f64 * 8192.0 / duration) - 96.0)
-            .round()
-            .clamp(100.0, 80_000.0) as u32;
-        command.args([
-            "-b:v",
-            &format!("{target_kbps}k"),
-            "-maxrate",
-            &format!("{target_kbps}k"),
-            "-bufsize",
-            &format!("{}k", target_kbps.saturating_mul(2)),
-        ]);
-    } else {
-        command.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "18",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-        ]);
-    }
+    command.creation_flags(CREATE_NO_WINDOW).args(&args);
     let mut child = command
-        .args([
-            "-avoid_negative_ts",
-            "make_zero",
-            "-movflags",
-            "+faststart",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-        ])
-        .arg(&output_path)
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Could not start FFmpeg: {error}"))?;
@@ -2417,14 +2456,18 @@ fn selector_hwnd(selector: &str) -> Option<HWND> {
 }
 
 fn unique_output_path(dir: &Path, stem: &str) -> PathBuf {
-    let first = dir.join(format!("{stem}.mp4"));
+    unique_output_path_with_ext(dir, stem, "mp4")
+}
+
+fn unique_output_path_with_ext(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
     if !first.exists() {
         return first;
     }
     (2..=999)
-        .map(|index| dir.join(format!("{stem}_{index}.mp4")))
+        .map(|index| dir.join(format!("{stem}_{index}.{ext}")))
         .find(|path| !path.exists())
-        .unwrap_or_else(|| dir.join(format!("{stem}_{}.mp4", std::process::id())))
+        .unwrap_or_else(|| dir.join(format!("{stem}_{}.{ext}", std::process::id())))
 }
 
 #[cfg(windows)]
@@ -3037,5 +3080,55 @@ mod tests {
         let other_window = "Chrome (0x9999)";
         let other_base = crate::window_list::selector_base_title(other_window).trim();
         assert!(!switch_base_titles.iter().any(|t| t == other_base || t == other_window.trim()));
+    }
+
+    #[test]
+    fn test_export_trim_uses_lossless_stream_copy_and_input_seek() {
+        let out_dir = Path::new("C:\\Videos");
+        let input_mp4 = Path::new("C:\\Videos\\clip.mp4");
+        let (out_path, trim_args) =
+            build_export_trim_args(input_mp4, out_dir, 12.5, 42.5, None).unwrap();
+        let trim_strs: Vec<String> = trim_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(out_path, Path::new("C:\\Videos\\clip_trimmed.mp4"));
+
+        let ss_pos = trim_strs.iter().position(|a| a == "-ss").unwrap();
+        let i_pos = trim_strs.iter().position(|a| a == "-i").unwrap();
+        assert!(ss_pos < i_pos, "-ss must precede -i for keyframe stream copy");
+        assert_eq!(trim_strs[ss_pos + 1], "12.500");
+        assert!(trim_strs.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(!trim_strs.iter().any(|a| a == "libx264"));
+        assert!(trim_strs.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+
+        // Zero-start trim omits -ss; non-mp4 keeps container and skips +faststart
+        let (webm_out, webm_args) = build_export_trim_args(
+            Path::new("C:\\Videos\\clip.webm"),
+            out_dir,
+            0.0,
+            10.0,
+            None,
+        )
+        .unwrap();
+        let webm_strs: Vec<String> = webm_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(webm_out, Path::new("C:\\Videos\\clip_trimmed.webm"));
+        assert!(!webm_strs.iter().any(|a| a == "-ss"));
+        assert!(!webm_strs.iter().any(|a| a == "+faststart"));
+
+        // Compress mode still re-encodes to target bitrate .mp4
+        let (comp_out, comp_args) =
+            build_export_trim_args(Path::new("C:\\Videos\\clip.webm"), out_dir, 5.0, 25.0, Some(10))
+                .unwrap();
+        let comp_strs: Vec<String> = comp_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(comp_out, Path::new("C:\\Videos\\clip_compressed.mp4"));
+        assert!(comp_strs.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(comp_strs.windows(2).any(|w| w == ["-movflags", "+faststart"]));
     }
 }
