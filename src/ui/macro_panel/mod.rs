@@ -3446,6 +3446,7 @@ impl CrosshairApp {
                                 step.network_process.trim().to_owned()
                             };
                             egui::ComboBox::from_id_salt((id_salt, "weak_net_process"))
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .width(175.0)
                                 .truncate()
                                 .selected_text(RichText::new(display_proc).size(12.0))
@@ -3480,6 +3481,7 @@ impl CrosshairApp {
                                     {
                                         step.network_process.clear();
                                         *live_sync = true;
+                                        ui.close();
                                     }
 
                                     let query_lower = search_query.trim().to_ascii_lowercase();
@@ -3511,6 +3513,7 @@ impl CrosshairApp {
                                                 if ui.selectable_label(selected, label).clicked() {
                                                     step.network_process = proc_opt.exe_name;
                                                     *live_sync = true;
+                                                    ui.close();
                                                 }
                                             }
                                         });
