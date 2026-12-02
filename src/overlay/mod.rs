@@ -29044,6 +29044,25 @@ mod windows_overlay {
         Ok(())
     }
 
+    fn trigger_weak_network_step(step: &MacroStep, enable: bool) {
+        if enable {
+            let cfg = step.effective_weak_network_config();
+            let target_label = if cfg.process_name.is_empty() {
+                "All processes".to_owned()
+            } else {
+                cfg.process_name.clone()
+            };
+            let msg = match crate::network_limiter::start_or_update_weak_network(cfg) {
+                Ok(()) => format!("Packet filter enabled ({target_label})."),
+                Err(error) => format!("Packet filter failed: {error}"),
+            };
+            send_network_action_status(msg);
+        } else {
+            crate::network_limiter::stop_weak_network();
+            send_network_action_status("Packet filter disabled (network restored).".to_owned());
+        }
+    }
+
     fn find_command_preset_by_spec(spec: &str) -> Option<CommandPreset> {
         let hook_state = HOOK_STATE.lock();
         find_preset_by_spec(
@@ -30212,6 +30231,14 @@ mod windows_overlay {
                 trigger_wifi_radio_step(true);
             }
 
+            MacroAction::EnableWeakNetwork => {
+                trigger_weak_network_step(step, true);
+            }
+
+            MacroAction::DisableWeakNetwork => {
+                trigger_weak_network_step(step, false);
+            }
+
             MacroAction::FunnyMemeReply => {
                 let _ = trigger_funny_meme_reply_step(preset_id, None, step);
             }
@@ -30989,6 +31016,14 @@ mod windows_overlay {
 
                 MacroAction::SetWifiRadioOn => {
                     trigger_wifi_radio_step(true);
+                }
+
+                MacroAction::EnableWeakNetwork => {
+                    trigger_weak_network_step(step, true);
+                }
+
+                MacroAction::DisableWeakNetwork => {
+                    trigger_weak_network_step(step, false);
                 }
 
                 MacroAction::FunnyMemeReply => {
@@ -31810,6 +31845,14 @@ mod windows_overlay {
 
                 MacroAction::SetWifiRadioOn => {
                     trigger_wifi_radio_step(true);
+                }
+
+                MacroAction::EnableWeakNetwork => {
+                    trigger_weak_network_step(step, true);
+                }
+
+                MacroAction::DisableWeakNetwork => {
+                    trigger_weak_network_step(step, false);
                 }
 
                 MacroAction::FunnyMemeReply => {
@@ -38105,6 +38148,8 @@ mod windows_overlay {
                 | MacroAction::RestoreInternetRoute
                 | MacroAction::SetWifiRadioOff
                 | MacroAction::SetWifiRadioOn
+                | MacroAction::EnableWeakNetwork
+                | MacroAction::DisableWeakNetwork
                 | MacroAction::EnableCrosshairProfile
                 | MacroAction::DisableCrosshair
                 | MacroAction::EnablePinPreset
@@ -38298,6 +38343,8 @@ mod windows_overlay {
             | MacroAction::RestoreInternetRoute
             | MacroAction::SetWifiRadioOff
             | MacroAction::SetWifiRadioOn
+            | MacroAction::EnableWeakNetwork
+            | MacroAction::DisableWeakNetwork
             | MacroAction::EnableCrosshairProfile
             | MacroAction::DisableCrosshair
             | MacroAction::EnablePinPreset
@@ -42724,6 +42771,7 @@ mod windows_overlay {
         let _ = restore_mouse_sensitivity_on_exit();
         let _ = restore_network_adapters_on_exit();
         let _ = restore_cut_internet_routes_on_exit();
+        crate::network_limiter::stop_weak_network();
         let _ = unsafe { ShowWindow(runtime.overlay_hwnd, SW_HIDE) };
         let _ = unsafe { ShowWindow(runtime.hud_hwnd, SW_HIDE) };
         let _ = unsafe { ShowWindow(runtime.pin_hwnd, SW_HIDE) };

@@ -31,6 +31,15 @@ struct NetworkAdapterNameCache {
 static NETWORK_ADAPTER_NAME_CACHE: Lazy<Mutex<NetworkAdapterNameCache>> =
     Lazy::new(|| Mutex::new(NetworkAdapterNameCache::default()));
 
+#[derive(Default)]
+struct NetworkProcessCache {
+    processes: Vec<crate::network_limiter::NetworkProcessOption>,
+    fetched_at: Option<Instant>,
+}
+
+static NETWORK_PROCESS_CACHE: Lazy<Mutex<NetworkProcessCache>> =
+    Lazy::new(|| Mutex::new(NetworkProcessCache::default()));
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 
 enum VariableValueKind {
@@ -2853,6 +2862,7 @@ impl CrosshairApp {
             MacroAction::EnableNetworkAdapter
                 | MacroAction::RestoreInternetRoute
                 | MacroAction::SetWifiRadioOn
+                | MacroAction::EnableWeakNetwork
         )
     }
 
@@ -2861,6 +2871,7 @@ impl CrosshairApp {
             MacroAction::DisableNetworkAdapter | MacroAction::EnableNetworkAdapter => 0,
             MacroAction::CutInternetRoute | MacroAction::RestoreInternetRoute => 1,
             MacroAction::SetWifiRadioOff | MacroAction::SetWifiRadioOn => 2,
+            MacroAction::DisableWeakNetwork | MacroAction::EnableWeakNetwork => 3,
             _ => 0,
         }
     }
@@ -2873,8 +2884,73 @@ impl CrosshairApp {
             (true, 1) => MacroAction::RestoreInternetRoute,
             (false, 2) => MacroAction::SetWifiRadioOff,
             (true, 2) => MacroAction::SetWifiRadioOn,
+            (false, 3) => MacroAction::DisableWeakNetwork,
+            (true, 3) => MacroAction::EnableWeakNetwork,
             _ => MacroAction::DisableNetworkAdapter,
         };
+    }
+
+    fn query_network_processes(force_refresh: bool) -> Vec<crate::network_limiter::NetworkProcessOption> {
+        const PROCESS_CACHE_TTL: Duration = Duration::from_secs(3);
+        let now = Instant::now();
+        if !force_refresh {
+            if let Ok(cache) = NETWORK_PROCESS_CACHE.lock() {
+                if cache
+                    .fetched_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < PROCESS_CACHE_TTL)
+                {
+                    return cache.processes.clone();
+                }
+            }
+        }
+        let processes = crate::network_limiter::list_running_network_processes();
+        if let Ok(mut cache) = NETWORK_PROCESS_CACHE.lock() {
+            cache.processes = processes.clone();
+            cache.fetched_at = Some(Instant::now());
+        }
+        processes
+    }
+
+    fn apply_weak_network_preset(step: &mut MacroStep, mode: WeakNetworkMode) {
+        step.network_weak_mode = mode;
+        match mode {
+            WeakNetworkMode::BlockAll => {
+                step.network_in_delay_ms = 0;
+                step.network_in_loss_percent = 100.0;
+                step.network_in_bandwidth_kbps = 0;
+                step.network_out_delay_ms = 0;
+                step.network_out_loss_percent = 100.0;
+                step.network_out_bandwidth_kbps = 0;
+            }
+            WeakNetworkMode::BlockUpload => {
+                step.network_in_delay_ms = 0;
+                step.network_in_loss_percent = 0.0;
+                step.network_in_bandwidth_kbps = 0;
+                step.network_out_delay_ms = 0;
+                step.network_out_loss_percent = 100.0;
+                step.network_out_bandwidth_kbps = 0;
+            }
+            WeakNetworkMode::BlockDownload => {
+                step.network_in_delay_ms = 0;
+                step.network_in_loss_percent = 100.0;
+                step.network_in_bandwidth_kbps = 0;
+                step.network_out_delay_ms = 0;
+                step.network_out_loss_percent = 0.0;
+                step.network_out_bandwidth_kbps = 0;
+            }
+            WeakNetworkMode::Custom => {}
+        }
+    }
+
+    fn weak_network_mode_label(mode: WeakNetworkMode, language: UiLanguage) -> &'static str {
+        match mode {
+            WeakNetworkMode::BlockAll => Self::tr_lang(language, "Block All", "Chặn tất cả"),
+            WeakNetworkMode::BlockUpload => Self::tr_lang(language, "Block Upload", "Chặn Upload"),
+            WeakNetworkMode::BlockDownload => {
+                Self::tr_lang(language, "Block Download", "Chặn Download")
+            }
+            WeakNetworkMode::Custom => Self::tr_lang(language, "Custom", "Tùy chỉnh"),
+        }
     }
 
     fn render_window_control_step_comboboxes(
@@ -3113,6 +3189,86 @@ impl CrosshairApp {
             });
     }
 
+    fn render_network_method_and_state(
+        ui: &mut egui::Ui,
+        language: UiLanguage,
+        id_salt: impl std::hash::Hash + Copy,
+        method: &mut u8,
+        is_enable: &mut bool,
+        is_wifi_target: bool,
+    ) {
+        egui::ComboBox::from_id_salt((id_salt, "network_method"))
+            .width(175.0)
+            .selected_text(
+                RichText::new(match *method {
+                    1 => Self::tr_lang(
+                        language,
+                        "Internet route (Instant)",
+                        "Tuyến mạng (Tức thì)",
+                    ),
+                    2 => Self::tr_lang(language, "Radio (Fast)", "Radio (Nhanh)"),
+                    3 => Self::tr_lang(
+                        language,
+                        "Packet Filter (WinDivert)",
+                        "Lọc gói tin (WinDivert)",
+                    ),
+                    _ => Self::tr_lang(language, "Adapter (Slow)", "Card mạng (Chậm)"),
+                })
+                .size(13.0),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    method,
+                    0,
+                    Self::tr_lang(language, "Adapter (Slow)", "Card mạng (Chậm)"),
+                );
+                ui.selectable_value(
+                    method,
+                    1,
+                    Self::tr_lang(
+                        language,
+                        "Internet route (Instant)",
+                        "Tuyến mạng (Tức thì)",
+                    ),
+                );
+                if is_wifi_target {
+                    ui.selectable_value(
+                        method,
+                        2,
+                        Self::tr_lang(language, "Radio (Fast)", "Radio (Nhanh)"),
+                    );
+                }
+                ui.selectable_value(
+                    method,
+                    3,
+                    Self::tr_lang(
+                        language,
+                        "Packet Filter (WinDivert)",
+                        "Lọc gói tin (WinDivert)",
+                    ),
+                );
+            });
+
+        egui::ComboBox::from_id_salt((id_salt, "network_state"))
+            .width(72.0)
+            .selected_text(
+                RichText::new(if *is_enable {
+                    Self::tr_lang(language, "On", "Bật")
+                } else {
+                    Self::tr_lang(language, "Off", "Tắt")
+                })
+                .size(13.0),
+            )
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    is_enable,
+                    false,
+                    Self::tr_lang(language, "Off", "Tắt"),
+                );
+                ui.selectable_value(is_enable, true, Self::tr_lang(language, "On", "Bật"));
+            });
+    }
+
     fn render_network_step_editor(
         ui: &mut egui::Ui,
         language: UiLanguage,
@@ -3125,98 +3281,387 @@ impl CrosshairApp {
         let mut method = Self::network_step_method_index(step.action);
         let original_action = step.action;
 
-        // Determine whether the current target is Wi-Fi (Radio option only applies to Wi-Fi)
         let is_wifi_target = {
             let k = step.key.trim();
             k.is_empty() || k.eq_ignore_ascii_case("wifi")
         };
 
-        // If the user previously had Radio selected but switched target to non-WiFi, reset to Slow
         if method == 2 && !is_wifi_target {
             method = 0;
         }
 
-        ui.horizontal(|ui| {
-            // 1. CHỌN MẠNG (Target Editor)
-            Self::render_network_adapter_target_editor(
-                ui,
-                language,
-                (id_salt, "network_target"),
-                &mut step.key,
-                live_sync,
-                width,
-            );
+        if method != 3 {
+            ui.horizontal(|ui| {
+                Self::render_network_adapter_target_editor(
+                    ui,
+                    language,
+                    (id_salt, "network_target"),
+                    &mut step.key,
+                    live_sync,
+                    width,
+                );
 
-            // Đọc lại target xem có phải WiFi không (vì target editor có thể đã thay đổi giá trị)
-            let is_wifi_target = {
-                let k = step.key.trim();
-                k.is_empty() || k.eq_ignore_ascii_case("wifi")
-            };
+                let is_wifi_target = {
+                    let k = step.key.trim();
+                    k.is_empty() || k.eq_ignore_ascii_case("wifi")
+                };
+                if method == 2 && !is_wifi_target {
+                    method = 0;
+                }
 
-            // Nếu trước đó đang chọn Radio nhưng chuyển target sang mạng khác ngoài WiFi thì reset về Slow
-            if method == 2 && !is_wifi_target {
-                method = 0;
-            }
+                Self::render_network_method_and_state(
+                    ui,
+                    language,
+                    id_salt,
+                    &mut method,
+                    &mut is_enable,
+                    is_wifi_target,
+                );
 
-            // 2. CHỌN TỐC ĐỘ (Method/Speed dropdown)
-            egui::ComboBox::from_id_salt((id_salt, "network_method"))
-                .width(170.0)
-                .selected_text(
-                    RichText::new(match method {
-                        1 => Self::tr_lang(
-                            language,
-                            "Internet route (Instant)",
-                            "Tuyến mạng (Tức thì)",
-                        ),
-                        2 => Self::tr_lang(language, "Radio (Fast)", "Radio (Nhanh)"),
-                        _ => Self::tr_lang(language, "Adapter (Slow)", "Card mạng (Chậm)"),
-                    })
-                    .size(13.0),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut method,
-                        0,
-                        Self::tr_lang(language, "Adapter (Slow)", "Card mạng (Chậm)"),
-                    );
-                    ui.selectable_value(
-                        &mut method,
-                        1,
-                        Self::tr_lang(language, "Internet route (Instant)", "Tuyến mạng (Tức thì)"),
-                    );
-                    // Radio is only available when Wi-Fi is selected.
-                    if is_wifi_target {
-                        ui.selectable_value(
-                            &mut method,
-                            2,
-                            Self::tr_lang(language, "Radio (Fast)", "Radio (Nhanh)"),
-                        );
+                Self::sync_network_step_action(step, is_enable, method);
+                if step.action != original_action {
+                    // When user switches into Packet Filter for the first time, default to On (Block All) and expanded.
+                    if matches!(step.action, MacroAction::DisableWeakNetwork)
+                        && !matches!(original_action, MacroAction::EnableWeakNetwork | MacroAction::DisableWeakNetwork)
+                    {
+                        step.action = MacroAction::EnableWeakNetwork;
+                        step.network_collapsed = false;
                     }
-                });
+                    *live_sync = true;
+                }
+            });
+            return;
+        }
 
-            // 3. CHỌN TRẠNG THÁI (State On/Off dropdown)
-            egui::ComboBox::from_id_salt((id_salt, "network_state"))
-                .width(72.0)
-                .selected_text(
-                    RichText::new(if is_enable {
-                        Self::tr_lang(language, "On", "Bật")
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                Self::render_network_method_and_state(
+                    ui,
+                    language,
+                    id_salt,
+                    &mut method,
+                    &mut is_enable,
+                    is_wifi_target,
+                );
+
+                if is_enable {
+                    let prev_mode = step.network_weak_mode;
+                    egui::ComboBox::from_id_salt((id_salt, "weak_net_mode"))
+                        .width(116.0)
+                        .selected_text(
+                            RichText::new(Self::weak_network_mode_label(
+                                step.network_weak_mode,
+                                language,
+                            ))
+                            .size(13.0),
+                        )
+                        .show_ui(ui, |ui| {
+                            for mode in [
+                                WeakNetworkMode::BlockAll,
+                                WeakNetworkMode::BlockUpload,
+                                WeakNetworkMode::BlockDownload,
+                                WeakNetworkMode::Custom,
+                            ] {
+                                ui.selectable_value(
+                                    &mut step.network_weak_mode,
+                                    mode,
+                                    Self::weak_network_mode_label(mode, language),
+                                );
+                            }
+                        });
+                    if step.network_weak_mode != prev_mode {
+                        Self::apply_weak_network_preset(step, step.network_weak_mode);
+                        *live_sync = true;
+                    }
+
+                    let collapse_icon = if step.network_collapsed { 0xe5cc } else { 0xe5cf };
+                    if ui
+                        .add_sized(
+                            [18.0, 18.0],
+                            Button::new(Self::material_icon_text(collapse_icon, 12.0)),
+                        )
+                        .on_hover_text(if step.network_collapsed {
+                            Self::tr_lang(language, "Expand network settings", "Mở rộng cài đặt mạng")
+                        } else {
+                            Self::tr_lang(language, "Collapse network settings", "Thu gọn cài đặt mạng")
+                        })
+                        .clicked()
+                    {
+                        step.network_collapsed = !step.network_collapsed;
+                        *live_sync = true;
+                    }
+
+                    let proc_summary = if step.network_process.trim().is_empty() {
+                        Self::tr_lang(language, "All", "Tất cả").to_owned()
                     } else {
-                        Self::tr_lang(language, "Off", "Tắt")
-                    })
-                    .size(13.0),
-                )
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        &mut is_enable,
-                        false,
-                        Self::tr_lang(language, "Off", "Tắt"),
-                    );
-                    ui.selectable_value(&mut is_enable, true, Self::tr_lang(language, "On", "Bật"));
-                });
+                        step.network_process.trim().to_owned()
+                    };
+                    if step.network_collapsed {
+                        let summary = if step.network_weak_mode == WeakNetworkMode::Custom {
+                            format!(
+                                "{} | In: {}ms {}% {}K | Out: {}ms {}% {}K",
+                                proc_summary,
+                                step.network_in_delay_ms,
+                                step.network_in_loss_percent.round() as u32,
+                                step.network_in_bandwidth_kbps,
+                                step.network_out_delay_ms,
+                                step.network_out_loss_percent.round() as u32,
+                                step.network_out_bandwidth_kbps,
+                            )
+                        } else {
+                            proc_summary
+                        };
+                        ui.weak(summary);
+                    }
+                } else {
+                    ui.weak(Self::tr_lang(
+                        language,
+                        "Stops packet filter and restores normal traffic",
+                        "Tắt lọc gói tin và khôi phục mạng bình thường",
+                    ));
+                }
+            });
 
             Self::sync_network_step_action(step, is_enable, method);
             if step.action != original_action {
                 *live_sync = true;
+            }
+
+            if method == 3 && is_enable && !step.network_collapsed {
+                ui.add_space(4.0);
+                let search_id = ui.make_persistent_id((id_salt, "weak_net_proc_search"));
+                egui::Grid::new((id_salt, "weak_net_settings_grid"))
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(Self::tr_lang(language, "Process:", "Process:"))
+                                .size(12.0),
+                        );
+                        ui.horizontal(|ui| {
+                            let display_proc = if step.network_process.trim().is_empty() {
+                                Self::tr_lang(language, "All processes", "Tất cả process")
+                                    .to_owned()
+                            } else {
+                                step.network_process.trim().to_owned()
+                            };
+                            egui::ComboBox::from_id_salt((id_salt, "weak_net_process"))
+                                .width(175.0)
+                                .truncate()
+                                .selected_text(RichText::new(display_proc).size(12.0))
+                                .show_ui(ui, |ui| {
+                                    let mut search_query = ui
+                                        .ctx()
+                                        .data_mut(|d| d.get_temp::<String>(search_id))
+                                        .unwrap_or_default();
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut search_query)
+                                            .desired_width(160.0)
+                                            .hint_text(Self::tr_lang(
+                                                language,
+                                                "Search process...",
+                                                "Tìm process...",
+                                            )),
+                                    );
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(search_id, search_query.clone()));
+                                    ui.separator();
+
+                                    if ui
+                                        .selectable_label(
+                                            step.network_process.trim().is_empty(),
+                                            Self::tr_lang(
+                                                language,
+                                                "All processes",
+                                                "Tất cả process",
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        step.network_process.clear();
+                                        *live_sync = true;
+                                    }
+
+                                    let query_lower = search_query.trim().to_ascii_lowercase();
+                                    let processes = Self::query_network_processes(false);
+                                    egui::ScrollArea::vertical()
+                                        .max_height(220.0)
+                                        .show(ui, |ui| {
+                                            for proc_opt in processes {
+                                                if !query_lower.is_empty()
+                                                    && !proc_opt
+                                                        .exe_name
+                                                        .to_ascii_lowercase()
+                                                        .contains(&query_lower)
+                                                {
+                                                    continue;
+                                                }
+                                                let selected = step
+                                                    .network_process
+                                                    .trim()
+                                                    .eq_ignore_ascii_case(&proc_opt.exe_name);
+                                                let label = if proc_opt.active_sockets > 0 {
+                                                    format!(
+                                                        "{} ({})",
+                                                        proc_opt.exe_name, proc_opt.active_sockets
+                                                    )
+                                                } else {
+                                                    proc_opt.exe_name.clone()
+                                                };
+                                                if ui.selectable_label(selected, label).clicked() {
+                                                    step.network_process = proc_opt.exe_name;
+                                                    *live_sync = true;
+                                                }
+                                            }
+                                        });
+                                });
+
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut step.network_process)
+                                        .desired_width(115.0)
+                                        .hint_text(Self::tr_lang(
+                                            language,
+                                            "All (or .exe)",
+                                            "Tất cả (hoặc .exe)",
+                                        )),
+                                )
+                                .changed()
+                            {
+                                *live_sync = true;
+                            }
+
+                            if ui
+                                .add_sized(
+                                    [20.0, 20.0],
+                                    Button::new(Self::material_icon_text(0xe5d5, 13.0)),
+                                )
+                                .on_hover_text(Self::tr_lang(
+                                    language,
+                                    "Refresh running processes",
+                                    "Làm mới danh sách process",
+                                ))
+                                .clicked()
+                            {
+                                let _ = Self::query_network_processes(true);
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(Self::tr_lang(
+                                language,
+                                "Download (In):",
+                                "Tải xuống (In):",
+                            ))
+                            .size(12.0),
+                        );
+                        ui.horizontal(|ui| {
+                            let mut custom_edited = false;
+                            ui.label(RichText::new("Delay").size(12.0));
+                            custom_edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut step.network_in_delay_ms)
+                                        .range(0..=30_000)
+                                        .suffix(" ms"),
+                                )
+                                .changed();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Loss").size(12.0));
+                            custom_edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut step.network_in_loss_percent)
+                                        .range(0.0..=100.0)
+                                        .speed(0.5)
+                                        .max_decimals(1)
+                                        .suffix("%"),
+                                )
+                                .changed();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Limit").size(12.0));
+                            custom_edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut step.network_in_bandwidth_kbps)
+                                        .range(0..=1_000_000)
+                                        .speed(10.0)
+                                        .suffix(" Kbps"),
+                                )
+                                .on_hover_text(Self::tr_lang(
+                                    language,
+                                    "0 = Unlimited",
+                                    "0 = Không giới hạn",
+                                ))
+                                .changed();
+                            if custom_edited {
+                                step.network_weak_mode = WeakNetworkMode::Custom;
+                                *live_sync = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label(
+                            RichText::new(Self::tr_lang(
+                                language,
+                                "Upload (Out):",
+                                "Tải lên (Out):",
+                            ))
+                            .size(12.0),
+                        );
+                        ui.horizontal(|ui| {
+                            let mut custom_edited = false;
+                            ui.label(RichText::new("Delay").size(12.0));
+                            custom_edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut step.network_out_delay_ms)
+                                        .range(0..=30_000)
+                                        .suffix(" ms"),
+                                )
+                                .changed();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Loss").size(12.0));
+                            custom_edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut step.network_out_loss_percent)
+                                        .range(0.0..=100.0)
+                                        .speed(0.5)
+                                        .max_decimals(1)
+                                        .suffix("%"),
+                                )
+                                .changed();
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Limit").size(12.0));
+                            custom_edited |= ui
+                                .add(
+                                    egui::DragValue::new(&mut step.network_out_bandwidth_kbps)
+                                        .range(0..=1_000_000)
+                                        .speed(10.0)
+                                        .suffix(" Kbps"),
+                                )
+                                .on_hover_text(Self::tr_lang(
+                                    language,
+                                    "0 = Unlimited",
+                                    "0 = Không giới hạn",
+                                ))
+                                .changed();
+                            if custom_edited {
+                                step.network_weak_mode = WeakNetworkMode::Custom;
+                                *live_sync = true;
+                            }
+                        });
+                        ui.end_row();
+                    });
+
+                #[cfg(windows)]
+                if !crate::platform::is_running_as_admin() {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 175, 70),
+                        Self::tr_lang(
+                            language,
+                            "Administrator permission is required to run WinDivert packet filtering.",
+                            "Cần chạy MacroNest với quyền Administrator để bật lọc gói tin WinDivert.",
+                        ),
+                    );
+                }
             }
         });
     }
@@ -4268,6 +4713,8 @@ impl CrosshairApp {
             MacroAction::RestoreInternetRoute,
             MacroAction::SetWifiRadioOff,
             MacroAction::SetWifiRadioOn,
+            MacroAction::EnableWeakNetwork,
+            MacroAction::DisableWeakNetwork,
         ]
     }
 
@@ -9486,15 +9933,7 @@ impl CrosshairApp {
                                                      if let Some(preset_id) = open_ai_preset_id {
                                                          pending_open_ai_preset_id = Some(preset_id);
                                                      }
-                                                } else if matches!(
-                                                    step.action,
-                                                    MacroAction::DisableNetworkAdapter
-                                                        | MacroAction::EnableNetworkAdapter
-                                                        | MacroAction::CutInternetRoute
-                                                        | MacroAction::RestoreInternetRoute
-                                                        | MacroAction::SetWifiRadioOff
-                                                        | MacroAction::SetWifiRadioOn
-                                                ) {
+                                                } else if Self::macro_action_is_network(step.action) {
                                                     Self::render_network_step_editor(
                                                         ui,
                                                         language,
@@ -11697,15 +12136,7 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                                                       if let Some(preset_id) = open_ai_preset_id {
                                                           pending_open_ai_preset_id = Some(preset_id);
                                                       }
-                                                } else if matches!(
-                                                    step.action,
-                                                    MacroAction::DisableNetworkAdapter
-                                                        | MacroAction::EnableNetworkAdapter
-                                                        | MacroAction::CutInternetRoute
-                                                        | MacroAction::RestoreInternetRoute
-                                                        | MacroAction::SetWifiRadioOff
-                                                        | MacroAction::SetWifiRadioOn
-                                                ) {
+                                                } else if Self::macro_action_is_network(step.action) {
                                                     Self::render_network_step_editor(
                                                         ui,
                                                         language,
@@ -14860,15 +15291,7 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                                                      if let Some(preset_id) = open_ai_preset_id {
                                                          pending_open_ai_preset_id = Some(preset_id);
                                                      }
-                                                } else if matches!(
-                                                    step.action,
-                                                    MacroAction::DisableNetworkAdapter
-                                                        | MacroAction::EnableNetworkAdapter
-                                                        | MacroAction::CutInternetRoute
-                                                        | MacroAction::RestoreInternetRoute
-                                                        | MacroAction::SetWifiRadioOff
-                                                        | MacroAction::SetWifiRadioOn
-                                                ) {
+                                                } else if Self::macro_action_is_network(step.action) {
                                                     Self::render_network_step_editor(
                                                         ui,
                                                         language,
@@ -22940,6 +23363,8 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
             MacroAction::RestoreInternetRoute,
             MacroAction::SetWifiRadioOff,
             MacroAction::SetWifiRadioOn,
+            MacroAction::EnableWeakNetwork,
+            MacroAction::DisableWeakNetwork,
             MacroAction::EnableZoomPreset,
             MacroAction::DisableZoom,
             MacroAction::FunnyMemeReply,

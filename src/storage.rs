@@ -13,6 +13,10 @@ use crate::model::{AppState, CrosshairStyle, ProfileRecord, VietnameseInputMode,
 const BUNDLED_ARDUINO_SERIAL_FIRMWARE: &[u8] = include_bytes!("../assets/firmware-serial.hex");
 #[cfg(windows)]
 const BUNDLED_NVENC_DLL: &[u8] = include_bytes!("../assets/bin/nvenc_d3d11.dll");
+#[cfg(all(windows, target_arch = "x86_64"))]
+const BUNDLED_WINDIVERT_DLL: &[u8] = include_bytes!("../assets/bin/WinDivert64.dll");
+#[cfg(all(windows, target_arch = "x86_64"))]
+const BUNDLED_WINDIVERT_SYS: &[u8] = include_bytes!("../assets/bin/WinDivert64.sys");
 
 
 #[derive(Debug, Clone)]
@@ -45,6 +49,8 @@ pub struct AppPaths {
     pub game_capture_zip: PathBuf,
     pub graphics_hook64_dll: PathBuf,
     pub nvenc_dll: PathBuf,
+    pub windivert_dll: PathBuf,
+    pub windivert_sys: PathBuf,
 }
 
 impl AppPaths {
@@ -110,6 +116,9 @@ impl AppPaths {
         let game_capture_zip = bin_dir.join("game_capture.zip");
         let graphics_hook64_dll = game_capture_dir.join("graphics-hook64.dll");
         let nvenc_dll = bin_dir.join("nvenc_d3d11.dll");
+        let windivert_dir = bin_dir.join("windivert");
+        let windivert_dll = windivert_dir.join("WinDivert64.dll");
+        let windivert_sys = windivert_dir.join("WinDivert64.sys");
 
         fs::create_dir_all(&root)?;
         fs::create_dir_all(&profiles_dir)?;
@@ -143,6 +152,8 @@ impl AppPaths {
             game_capture_zip,
             graphics_hook64_dll,
             nvenc_dll,
+            windivert_dll,
+            windivert_sys,
         })
     }
 
@@ -186,6 +197,18 @@ impl AppPaths {
         ensure_bundled_file(&self.arduino_firmware_hex, BUNDLED_ARDUINO_SERIAL_FIRMWARE)?;
         #[cfg(windows)]
         ensure_bundled_file(&self.nvenc_dll, BUNDLED_NVENC_DLL)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.ensure_windivert_runtime_files()?;
+        Ok(())
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn ensure_windivert_runtime_files(&self) -> Result<()> {
+        if let Some(dir) = self.windivert_dll.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        ensure_bundled_file(&self.windivert_dll, BUNDLED_WINDIVERT_DLL)?;
+        ensure_bundled_file(&self.windivert_sys, BUNDLED_WINDIVERT_SYS)?;
         Ok(())
     }
 

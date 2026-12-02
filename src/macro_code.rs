@@ -653,6 +653,9 @@ fn step_field_is_relevant(action: crate::model::MacroAction, field: &str) -> boo
                 | MacroAction::BackgroundKey
         );
     }
+    if field.starts_with("network_") {
+        return action == MacroAction::EnableWeakNetwork;
+    }
     true
 }
 
@@ -1380,5 +1383,67 @@ mod tests {
         assert!(encoded.starts_with(PREFIX_GROUPS_V5));
         let decoded = decode_shared_groups(&encoded).expect("decode multi-group bundle");
         assert_eq!(decoded.groups, vec![g1, g2]);
+    }
+
+    #[test]
+    fn weak_network_steps_round_trip_and_effective_config() {
+        use crate::model::{MacroAction, WeakNetworkMode};
+
+        let on_step = MacroStep {
+            action: MacroAction::EnableWeakNetwork,
+            network_process: "RobloxPlayerBeta.exe".to_owned(),
+            network_weak_mode: WeakNetworkMode::Custom,
+            network_in_delay_ms: 80,
+            network_in_loss_percent: 15.5,
+            network_in_bandwidth_kbps: 256,
+            network_out_delay_ms: 40,
+            network_out_loss_percent: 100.0,
+            network_out_bandwidth_kbps: 128,
+            network_collapsed: true,
+            ..MacroStep::default()
+        };
+        let off_step = MacroStep {
+            action: MacroAction::DisableWeakNetwork,
+            ..MacroStep::default()
+        };
+
+        let shared = SharedMacroPreset {
+            preset: MacroPreset {
+                id: 9,
+                steps: vec![on_step.clone(), off_step.clone()],
+                ..MacroPreset::default()
+            },
+            resources: MacroShareResources::default(),
+        };
+
+        let encoded = encode_shared_preset(&shared).expect("encode weak net preset");
+        let decoded = decode_shared_preset(&encoded).expect("decode weak net preset");
+        assert_eq!(decoded.preset.steps.len(), 2);
+        let restored_on = &decoded.preset.steps[0];
+        assert_eq!(restored_on.action, MacroAction::EnableWeakNetwork);
+        assert_eq!(restored_on.network_process, "RobloxPlayerBeta.exe");
+        assert_eq!(restored_on.network_weak_mode, WeakNetworkMode::Custom);
+        assert_eq!(restored_on.network_in_delay_ms, 80);
+        assert!((restored_on.network_in_loss_percent - 15.5).abs() < 1e-4);
+        assert_eq!(restored_on.network_in_bandwidth_kbps, 256);
+        assert_eq!(restored_on.network_out_delay_ms, 40);
+        assert!((restored_on.network_out_loss_percent - 100.0).abs() < 1e-4);
+        assert_eq!(restored_on.network_out_bandwidth_kbps, 128);
+        assert_eq!(decoded.preset.steps[1].action, MacroAction::DisableWeakNetwork);
+
+        let cfg = restored_on.effective_weak_network_config();
+        assert_eq!(cfg.process_name, "RobloxPlayerBeta.exe");
+        assert_eq!(cfg.inbound.delay_ms, 80);
+        assert_eq!(cfg.outbound.bandwidth_kbps, 128);
+
+        let block_all = MacroStep {
+            action: MacroAction::EnableWeakNetwork,
+            network_weak_mode: WeakNetworkMode::BlockAll,
+            network_in_loss_percent: 0.0,
+            ..MacroStep::default()
+        };
+        let block_cfg = block_all.effective_weak_network_config();
+        assert_eq!(block_cfg.inbound.loss_percent, 100.0);
+        assert_eq!(block_cfg.outbound.loss_percent, 100.0);
     }
 }

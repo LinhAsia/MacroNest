@@ -11252,6 +11252,8 @@ impl CrosshairApp {
             MacroAction::RestoreInternetRoute => "RestoreInternet",
             MacroAction::SetWifiRadioOff => "SetWifiRadioOff",
             MacroAction::SetWifiRadioOn => "SetWifiRadioOn",
+            MacroAction::EnableWeakNetwork => "EnableWeakNetwork",
+            MacroAction::DisableWeakNetwork => "DisableWeakNetwork",
             MacroAction::EnableCrosshairProfile => "EnableCrosshair",
             MacroAction::DisableCrosshair => "DisableCrosshair",
             MacroAction::EnablePinPreset => "EnablePin",
@@ -11404,6 +11406,14 @@ impl CrosshairApp {
             MacroAction::SetWifiRadioOn => (
                 "macro_action_tooltip.set_wifi_radio_on",
                 "Instantly turn on the Wi-Fi radio using the Windows Radio API — like pressing the hardware Wi-Fi button.",
+            ),
+            MacroAction::EnableWeakNetwork => (
+                "macro_action_tooltip.enable_weak_network",
+                "Intercept packets via WinDivert to block network or simulate packet loss, delay, and bandwidth limits per process or system-wide.",
+            ),
+            MacroAction::DisableWeakNetwork => (
+                "macro_action_tooltip.disable_weak_network",
+                "Stop the active WinDivert packet filter and immediately restore normal network traffic.",
             ),
             MacroAction::EnableCrosshairProfile => (
                 "macro_action_tooltip.enable_crosshair_profile",
@@ -11755,6 +11765,8 @@ impl CrosshairApp {
             MacroAction::RestoreInternetRoute => 0xe2bd,
             MacroAction::SetWifiRadioOff => 0xe648,
             MacroAction::SetWifiRadioOn => 0xe63e,
+            MacroAction::EnableWeakNetwork => 0xe897,
+            MacroAction::DisableWeakNetwork => 0xe898,
             MacroAction::EnableCrosshairProfile => 0xe3c5,
             MacroAction::DisableCrosshair => 0xe1b7,
             MacroAction::EnablePinPreset => 0xe0c8,
@@ -11887,6 +11899,12 @@ impl CrosshairApp {
             }
             MacroAction::SetWifiRadioOn => {
                 ("macro_action_short_label.set_wifi_radio_on", "RadioOn")
+            }
+            MacroAction::EnableWeakNetwork => {
+                ("macro_action_short_label.enable_weak_network", "WeakNetOn")
+            }
+            MacroAction::DisableWeakNetwork => {
+                ("macro_action_short_label.disable_weak_network", "WeakNetOff")
             }
             MacroAction::EnableCrosshairProfile => {
                 ("macro_action_short_label.enable_crosshair_profile", "Cross")
@@ -12048,6 +12066,8 @@ impl CrosshairApp {
                 | MacroAction::RestoreInternetRoute
                 | MacroAction::SetWifiRadioOff
                 | MacroAction::SetWifiRadioOn
+                | MacroAction::EnableWeakNetwork
+                | MacroAction::DisableWeakNetwork
         ) {
             return match language {
                 UiLanguage::Vietnamese => "Mạng".to_owned(),
@@ -12098,6 +12118,8 @@ impl CrosshairApp {
                 | MacroAction::RestoreInternetRoute
                 | MacroAction::SetWifiRadioOff
                 | MacroAction::SetWifiRadioOn
+                | MacroAction::EnableWeakNetwork
+                | MacroAction::DisableWeakNetwork
         ) {
             char::from_u32(0xe1ba).unwrap_or('?')
         } else {
@@ -12279,6 +12301,8 @@ impl CrosshairApp {
                 | MacroAction::UnlockMouse
                 | MacroAction::Wait
                 | MacroAction::JumpToStep
+                | MacroAction::EnableWeakNetwork
+                | MacroAction::DisableWeakNetwork
         )
     }
 

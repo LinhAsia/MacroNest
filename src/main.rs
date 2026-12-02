@@ -17,6 +17,7 @@ mod emulator_watch;
 #[cfg(windows)]
 mod memory_debugger;
 mod model;
+pub mod network_limiter;
 mod ocr;
 mod overlay;
 mod platform;

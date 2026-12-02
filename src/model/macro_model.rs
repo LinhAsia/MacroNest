@@ -36,6 +36,10 @@ pub enum MacroAction {
     RestoreInternetRoute,
     SetWifiRadioOff,
     SetWifiRadioOn,
+    #[serde(alias = "StartWeakNetwork", alias = "BlockProcessNetwork")]
+    EnableWeakNetwork,
+    #[serde(alias = "StopWeakNetwork", alias = "UnblockProcessNetwork")]
+    DisableWeakNetwork,
     EnableCrosshairProfile,
     DisableCrosshair,
     EnablePinPreset,
@@ -503,6 +507,37 @@ pub struct MacroStep {
     pub data_table_id: Option<u32>,
     #[serde(default)]
     pub data_table_target_state: DataTableTargetState,
+    #[serde(default)]
+    pub network_process: String,
+    #[serde(default)]
+    pub network_weak_mode: WeakNetworkMode,
+    #[serde(default)]
+    pub network_in_delay_ms: u32,
+    #[serde(default = "default_network_loss_full")]
+    pub network_in_loss_percent: f32,
+    #[serde(default)]
+    pub network_in_bandwidth_kbps: u32,
+    #[serde(default)]
+    pub network_out_delay_ms: u32,
+    #[serde(default = "default_network_loss_full")]
+    pub network_out_loss_percent: f32,
+    #[serde(default)]
+    pub network_out_bandwidth_kbps: u32,
+    #[serde(default)]
+    pub network_collapsed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum WeakNetworkMode {
+    #[default]
+    BlockAll,
+    BlockUpload,
+    BlockDownload,
+    Custom,
+}
+
+fn default_network_loss_full() -> f32 {
+    100.0
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -666,6 +701,15 @@ impl Default for MacroStep {
             scan_instruction_timeout_ms: 5000,
             data_table_id: None,
             data_table_target_state: DataTableTargetState::default(),
+            network_process: String::new(),
+            network_weak_mode: WeakNetworkMode::default(),
+            network_in_delay_ms: 0,
+            network_in_loss_percent: 100.0,
+            network_in_bandwidth_kbps: 0,
+            network_out_delay_ms: 0,
+            network_out_loss_percent: 100.0,
+            network_out_bandwidth_kbps: 0,
+            network_collapsed: false,
         }
     }
 }
@@ -916,6 +960,57 @@ impl MacroStep {
 
     fn legacy_mouse_speed_multiplier(&self) -> f32 {
         self.mouse_speed_percent.max(10) as f32 / 100.0
+    }
+
+    pub fn effective_weak_network_config(&self) -> crate::network_limiter::WeakNetworkConfig {
+        use crate::network_limiter::{NetworkDirectionConfig, WeakNetworkConfig};
+        let (inbound, outbound) = match self.network_weak_mode {
+            WeakNetworkMode::BlockAll => (
+                NetworkDirectionConfig {
+                    delay_ms: 0,
+                    loss_percent: 100.0,
+                    bandwidth_kbps: 0,
+                },
+                NetworkDirectionConfig {
+                    delay_ms: 0,
+                    loss_percent: 100.0,
+                    bandwidth_kbps: 0,
+                },
+            ),
+            WeakNetworkMode::BlockUpload => (
+                NetworkDirectionConfig::default(),
+                NetworkDirectionConfig {
+                    delay_ms: 0,
+                    loss_percent: 100.0,
+                    bandwidth_kbps: 0,
+                },
+            ),
+            WeakNetworkMode::BlockDownload => (
+                NetworkDirectionConfig {
+                    delay_ms: 0,
+                    loss_percent: 100.0,
+                    bandwidth_kbps: 0,
+                },
+                NetworkDirectionConfig::default(),
+            ),
+            WeakNetworkMode::Custom => (
+                NetworkDirectionConfig {
+                    delay_ms: self.network_in_delay_ms,
+                    loss_percent: self.network_in_loss_percent.clamp(0.0, 100.0),
+                    bandwidth_kbps: self.network_in_bandwidth_kbps,
+                },
+                NetworkDirectionConfig {
+                    delay_ms: self.network_out_delay_ms,
+                    loss_percent: self.network_out_loss_percent.clamp(0.0, 100.0),
+                    bandwidth_kbps: self.network_out_bandwidth_kbps,
+                },
+            ),
+        };
+        WeakNetworkConfig {
+            process_name: self.network_process.trim().to_owned(),
+            inbound,
+            outbound,
+        }
     }
 }
 
