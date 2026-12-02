@@ -2928,7 +2928,7 @@ fn scan_aob_bucket(
 fn intersect_scan_region(region: ScanRegion, start: usize, end: usize) -> Option<ScanRegion> {
     let intersection_start = region.base.max(start);
     let intersection_end = region.base.saturating_add(region.size).min(end);
-    (intersection_start < intersection_end).then_some(ScanRegion {
+    (intersection_start < intersection_end).then(|| ScanRegion {
         base: intersection_start,
         size: intersection_end - intersection_start,
     })
@@ -6615,6 +6615,19 @@ mod tests {
             true
         });
         assert_eq!(single_found, vec![8, 40, 118]);
+    }
+
+    #[test]
+    fn test_intersect_scan_region_non_overlapping_does_not_underflow() {
+        let before = ScanRegion { base: 0x1000, size: 0x1000 };
+        assert!(intersect_scan_region(before, 0x3000, 0x5000).is_none());
+
+        let after = ScanRegion { base: 0x6000, size: 0x1000 };
+        assert!(intersect_scan_region(after, 0x3000, 0x5000).is_none());
+
+        let overlap = ScanRegion { base: 0x2800, size: 0x1000 };
+        let clipped = intersect_scan_region(overlap, 0x3000, 0x5000).unwrap();
+        assert_eq!((clipped.base, clipped.size), (0x3000, 0x800));
     }
 }
 

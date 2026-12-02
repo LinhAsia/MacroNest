@@ -443,7 +443,17 @@ fn scan_aob_for_script(pid: u32, module: &str, pattern: &str) -> Result<usize, S
     #[cfg(windows)]
     {
         let total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let options = crate::process_memory::MemoryScanOptions::default();
+        let options = crate::process_memory::MemoryScanOptions {
+            writable: false,
+            executable: true,
+            copy_on_write: true,
+            active_memory_only: false,
+            mem_private: true,
+            mem_image: true,
+            mem_mapped: false,
+            alignment: Some(1),
+            ..Default::default()
+        };
         if !module.is_empty() {
             let modules = crate::memory_debugger::debugger::process_modules(pid)
                 .map_err(|e| format!("Could not read modules for AOB scan: {e}"))?;
