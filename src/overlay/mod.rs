@@ -30483,6 +30483,15 @@ mod windows_overlay {
                 execute_stop_instruction_scan_action_step();
             }
 
+            MacroAction::EnableEspPreset | MacroAction::DisableEspPreset => {
+                if let Some(esp_preset_id) = step.esp_preset_id {
+                    set_esp_preset_enabled(
+                        esp_preset_id,
+                        step.action == MacroAction::EnableEspPreset,
+                    );
+                }
+            }
+
             _ => {
                 let _ = send_key_event(step);
             }
@@ -36447,6 +36456,24 @@ mod windows_overlay {
                 tx.try_send(1),
                 Err(crossbeam_channel::TrySendError::Disconnected(1))
             ));
+        }
+
+        #[test]
+        fn hold_abort_step_toggles_esp_preset_enabled() {
+            let _lock = TEST_MUTEX.lock();
+            let mut preset = crate::model::EspPreset::new(777);
+            preset.enabled = false;
+            HOOK_STATE.lock().esp_presets = vec![preset];
+
+            let mut step = MacroStep::default();
+            step.action = MacroAction::EnableEspPreset;
+            step.esp_preset_id = Some(777);
+            execute_hold_abort_step(1, &step, AbortStepKind::PressStop);
+            assert!(HOOK_STATE.lock().esp_presets[0].enabled);
+
+            step.action = MacroAction::DisableEspPreset;
+            execute_hold_abort_step(1, &step, AbortStepKind::PressStop);
+            assert!(!HOOK_STATE.lock().esp_presets[0].enabled);
         }
 
         #[test]
