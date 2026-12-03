@@ -46,6 +46,14 @@ pub enum EspOrientationSource {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum EspFovMode {
+    #[default]
+    HorizontalDeg,
+    VerticalDeg,
+    VerticalRad,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum EspAutoScanMode {
     #[default]
     Stride,
@@ -191,8 +199,32 @@ pub struct EspPreset {
     pub screen_offset_x: f32,
     pub screen_offset_y: f32,
     pub horizontal_fov: f32,
+    #[serde(default)]
+    pub fov_mode: EspFovMode,
     pub vertical_projection_multiplier: f32,
     pub horizontal_projection_multiplier: f32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub horizontal_fov_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub yaw_offset_degrees_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pitch_offset_degrees_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pitch_multiplier_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub direction_multiplier_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_vertical_offset_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub height_scale_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub horizontal_projection_multiplier_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vertical_projection_multiplier_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen_offset_x_expr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screen_offset_y_expr: String,
     pub marker_source: EspMarkerSource,
     pub marker: EspMarkerKind,
     /// Image file path. Kept under its original key for saved-preset compatibility.
@@ -325,8 +357,20 @@ impl EspPreset {
             screen_offset_x: 0.0,
             screen_offset_y: 0.0,
             horizontal_fov: 90.0,
+            fov_mode: EspFovMode::HorizontalDeg,
             vertical_projection_multiplier: 1.0,
             horizontal_projection_multiplier: 1.0,
+            horizontal_fov_expr: String::new(),
+            yaw_offset_degrees_expr: String::new(),
+            pitch_offset_degrees_expr: String::new(),
+            pitch_multiplier_expr: String::new(),
+            direction_multiplier_expr: String::new(),
+            target_vertical_offset_expr: String::new(),
+            height_scale_expr: String::new(),
+            horizontal_projection_multiplier_expr: String::new(),
+            vertical_projection_multiplier_expr: String::new(),
+            screen_offset_x_expr: String::new(),
+            screen_offset_y_expr: String::new(),
             marker_source: EspMarkerSource::Geometry,
             marker: EspMarkerKind::Dot,
             marker_asset_path: String::new(),
@@ -1452,8 +1496,23 @@ pub(crate) fn project_esp(
     if preset.invert_pitch {
         camera_up = -camera_up;
     }
-    let half_fov_x = (preset.horizontal_fov.clamp(1.0, 179.0).to_radians() * 0.5).max(0.001);
-    let half_fov_y = (half_fov_x.tan() / aspect.max(0.01)).atan();
+    let (half_fov_x, half_fov_y) = match preset.fov_mode {
+        EspFovMode::HorizontalDeg => {
+            let hx = (preset.horizontal_fov.clamp(1.0, 179.0).to_radians() * 0.5).max(0.001);
+            let hy = (hx.tan() / aspect.max(0.01)).atan();
+            (hx, hy)
+        }
+        EspFovMode::VerticalDeg => {
+            let hy = (preset.horizontal_fov.clamp(1.0, 179.0).to_radians() * 0.5).max(0.001);
+            let hx = (hy.tan() * aspect.max(0.01)).atan();
+            (hx, hy)
+        }
+        EspFovMode::VerticalRad => {
+            let hy = (preset.horizontal_fov.clamp(0.01, 3.12) * 0.5).max(0.001);
+            let hx = (hy.tan() * aspect.max(0.01)).atan();
+            (hx, hy)
+        }
+    };
     let horizontal_projection_multiplier = if preset.horizontal_projection_multiplier.is_finite() {
         preset.horizontal_projection_multiplier.max(0.0)
     } else {
@@ -2558,6 +2617,31 @@ mod tests {
         assert_eq!(targets3[0].1, 0x2000);
         assert_eq!(targets3[1].1, 0x3000);
         assert_eq!(state.dropped_address, Some(0x1000));
+    }
+
+    #[test]
+    fn project_esp_supports_vertical_deg_and_vertical_rad_fov_modes() {
+        let mut h_preset = EspPreset::new(1);
+        h_preset.fov_mode = super::EspFovMode::HorizontalDeg;
+        h_preset.horizontal_fov = 90.0;
+
+        let mut v_deg_preset = h_preset.clone();
+        v_deg_preset.fov_mode = super::EspFovMode::VerticalDeg;
+        // For 16:9, horizontal 90 deg corresponds to vertical atan(tan(45 deg) / (16/9)) * 2
+        let v_rad = 2.0 * (1.0_f32 / (16.0 / 9.0)).atan();
+        v_deg_preset.horizontal_fov = v_rad.to_degrees();
+
+        let mut v_rad_preset = h_preset.clone();
+        v_rad_preset.fov_mode = super::EspFovMode::VerticalRad;
+        v_rad_preset.horizontal_fov = v_rad;
+
+        let target = [10.0, 2.0, 1.5];
+        let p_h = super::project_esp(&h_preset, target, [0.0; 3], 0.0, 0.0, 16.0 / 9.0).unwrap();
+        let p_vd = super::project_esp(&v_deg_preset, target, [0.0; 3], 0.0, 0.0, 16.0 / 9.0).unwrap();
+        let p_vr = super::project_esp(&v_rad_preset, target, [0.0; 3], 0.0, 0.0, 16.0 / 9.0).unwrap();
+
+        assert!((p_h.normalized_x - p_vd.normalized_x).abs() < 1e-4 && (p_h.normalized_y - p_vd.normalized_y).abs() < 1e-4);
+        assert!((p_h.normalized_x - p_vr.normalized_x).abs() < 1e-4 && (p_h.normalized_y - p_vr.normalized_y).abs() < 1e-4);
     }
 }
 

@@ -26413,30 +26413,34 @@ mod windows_overlay {
                     read_frame.begin_sample();
                     let mut all_preset_targets: HashMap<u32, Vec<([f32; 3], usize, usize)>> =
                         HashMap::with_capacity(presets.len());
-                    for sample in &presets {
+                    let resolved_presets: Vec<crate::model::EspPreset> = presets
+                        .iter()
+                        .map(|sample| resolve_esp_dynamic_preset(&sample.preset, &mut read_frame).into_owned())
+                        .collect();
+                    for preset in &resolved_presets {
                         if let Ok((pid, camera, _, _, _)) =
-                            read_esp_view_inputs(&sample.preset, &mut read_frame)
+                            read_esp_view_inputs(preset, &mut read_frame)
                         {
                             if let Ok(mut targets) =
-                                read_esp_targets(&sample.preset, &mut read_frame, pid)
+                                read_esp_targets(preset, &mut read_frame, pid)
                             {
-                                let uses_hit_list = sample.preset.scan_mode()
+                                let uses_hit_list = preset.scan_mode()
                                     != crate::model::EspAutoScanMode::Stride
-                                    && sample.preset.scan_mode()
+                                    && preset.scan_mode()
                                         != crate::model::EspAutoScanMode::ManualAddresses
-                                    || sample.preset.entity_auto_hit_order;
-                                if sample.preset.entity_hit_order_drop_nearest
+                                    || preset.entity_auto_hit_order;
+                                if preset.entity_hit_order_drop_nearest
                                     && !uses_hit_list
-                                    && ACTIVE_ESP_SCAN_PRESET_ID.load(Ordering::Acquire) != sample.preset.id
+                                    && ACTIVE_ESP_SCAN_PRESET_ID.load(Ordering::Acquire) != preset.id
                                 {
                                     let mut drop_map = ESP_RUNTIME_DROPPED_SELF.lock();
-                                    let record = drop_map.entry(sample.preset.id).or_insert_with(|| {
+                                    let record = drop_map.entry(preset.id).or_insert_with(|| {
                                         let mut s = crate::model::EspRuntimeDropSelfState::default();
                                         s.arm();
                                         RuntimeDropSelfRecord {
                                             state: s,
-                                            last_root: sample.preset.entity_root.clone(),
-                                            last_count: sample.preset.entity_count,
+                                            last_root: preset.entity_root.clone(),
+                                            last_count: preset.entity_count,
                                         }
                                     });
                                     crate::model::filter_runtime_drop_self(
@@ -26445,29 +26449,28 @@ mod windows_overlay {
                                         |idx| {
                                             read_frame
                                                 .entity_pointer_exprs
-                                                .get(&(sample.preset.id, idx))
+                                                .get(&(preset.id, idx))
                                                 .cloned()
                                         },
                                         &mut record.state,
                                     );
                                 }
                                 if !targets.is_empty() {
-                                    all_preset_targets.insert(sample.preset.id, targets);
+                                    all_preset_targets.insert(preset.id, targets);
                                 }
                             }
                         }
                     }
-                    for sample in &presets {
-                        let preset = &sample.preset;
+                    for (sample, preset) in presets.iter().zip(resolved_presets.iter()) {
                         let mut targets =
                             all_preset_targets.get(&preset.id).cloned().unwrap_or_default();
                         if preset.entity_exclude_near_preset_enabled {
                             if let Some(other_id) = preset.entity_exclude_near_preset_id {
                                 if let Some(other_targets) = all_preset_targets.get(&other_id) {
-                                    let other_vertical_offset = presets
+                                    let other_vertical_offset = resolved_presets
                                         .iter()
-                                        .find(|s| s.preset.id == other_id)
-                                        .map(|s| s.preset.target_vertical_offset)
+                                        .find(|p| p.id == other_id)
+                                        .map(|p| p.target_vertical_offset)
                                         .unwrap_or(0.0);
                                     crate::model::filter_exclude_near_targets(
                                         &mut targets,
@@ -26804,17 +26807,42 @@ mod windows_overlay {
             expression: &str,
             value_type: crate::model::MemoryValueType,
         ) -> Result<f32, String> {
-            let expr = expression.trim();
+            let expanded = super::math_expr::interpolate_variables(expression.trim());
+            let expr = expanded.trim();
             if expr.is_empty() {
                 return Err("expression is empty".to_owned());
             }
 
-            // 1. Direct float literal (e.g. "-466", "65.5", "1251.916")
-            if let Ok(val) = expr.parse::<f32>() {
+            // 1. Direct float literal (e.g. "-466", "65.5", "1251.916", or expanded "{var}")
+            if let Ok(val) = expr.parse::<f32>()
+                && val.is_finite()
+            {
                 return Ok(val);
             }
 
-            // 2. Direct hex address (e.g. "0x2813B5CC928" or "0X2813B5CC928")
+            let is_address_like = expr.starts_with('@')
+                || expr.contains('{')
+                || expr.contains('[')
+                || expr.to_lowercase().contains(".dll")
+                || expr.to_lowercase().contains(".exe")
+                || expr.trim_start().to_ascii_lowercase().starts_with("0x");
+
+            // 2. Pure numeric / variable arithmetic (e.g. "{cam_fov} * 57.29578", "({a} + {b}) * 0.5")
+            if !is_address_like
+                && expr.bytes().all(|b| {
+                    matches!(
+                        b,
+                        b'0'..=b'9' | b'.' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' | b' ' | b'\t'
+                    )
+                })
+            {
+                let val = super::math_expr::evaluate_math_expression_f64(expr);
+                if val.is_finite() {
+                    return Ok(val as f32);
+                }
+            }
+
+            // 3. Direct hex address (e.g. "0x2813B5CC928" or "0X2813B5CC928")
             if expr.starts_with("0x") || expr.starts_with("0X") {
                 if let Ok(addr) = usize::from_str_radix(
                     expr.trim_start_matches("0x").trim_start_matches("0X"),
@@ -26831,38 +26859,31 @@ mod windows_overlay {
                 }
             }
 
-            // 3. If the expression is address-like (contains variables like {a} + 8, pointers, or module offsets),
-            // resolve it directly as a memory address rather than splitting on math operators.
-            let is_address_like = expr.starts_with('@')
-                || expr.contains('{')
-                || expr.contains('[')
-                || expr.to_lowercase().contains(".dll")
-                || expr.to_lowercase().contains(".exe")
-                || expr.trim_start().to_ascii_lowercase().starts_with("0x");
-
-            if is_address_like {
-                if let Some((target_pid, address)) = self.resolve_address(pid, expr, false) {
-                    let tag = esp_value_type_tag(value_type);
-                    if let Some(value) = self.values.get(&(target_pid, address, tag)) {
-                        return Ok(*value);
-                    }
-                    let val = match self.read_numeric_value(target_pid, address, value_type) {
-                        Ok(val) => val,
-                        Err(_) => {
-                            if let Some((t_pid, addr)) = self.resolve_address(pid, expr, true) {
-                                self.read_numeric_value(t_pid, addr, value_type)
-                                    .map_err(|err| err.to_string())?
-                            } else {
-                                return Err("could not be resolved".to_owned());
-                            }
-                        }
-                    };
-                    self.values.insert((target_pid, address, tag), val);
-                    return Ok(val);
+            // 4. Address-like expressions, registered symbols, or module offsets.
+            if (is_address_like || !expr.contains(' '))
+                && !expr.contains('{')
+                && let Some((target_pid, address)) = self.resolve_address(pid, expr, false)
+            {
+                let tag = esp_value_type_tag(value_type);
+                if let Some(value) = self.values.get(&(target_pid, address, tag)) {
+                    return Ok(*value);
                 }
+                let val = match self.read_numeric_value(target_pid, address, value_type) {
+                    Ok(val) => val,
+                    Err(_) => {
+                        if let Some((t_pid, addr)) = self.resolve_address(pid, expr, true) {
+                            self.read_numeric_value(t_pid, addr, value_type)
+                                .map_err(|err| err.to_string())?
+                        } else {
+                            return Err("could not be resolved".to_owned());
+                        }
+                    }
+                };
+                self.values.insert((target_pid, address, tag), val);
+                return Ok(val);
             }
 
-            // 4. Simple math operators: +, -, *, / outside bracket scope ']'
+            // 5. Simple math operators: +, -, *, / outside bracket scope ']'
             let mut op_idx = None;
             let mut chosen_op = None;
             let mut bracket_depth = 0;
@@ -27119,6 +27140,62 @@ mod windows_overlay {
                 bytes.first().map(|&b| b as f32)?
             }
         })
+    }
+
+    fn resolve_esp_dynamic_preset<'a>(
+        preset: &'a crate::model::EspPreset,
+        frame: &mut EspReadFrame,
+    ) -> std::borrow::Cow<'a, crate::model::EspPreset> {
+        let exprs = [
+            &preset.horizontal_fov_expr,
+            &preset.yaw_offset_degrees_expr,
+            &preset.pitch_offset_degrees_expr,
+            &preset.pitch_multiplier_expr,
+            &preset.direction_multiplier_expr,
+            &preset.target_vertical_offset_expr,
+            &preset.height_scale_expr,
+            &preset.horizontal_projection_multiplier_expr,
+            &preset.vertical_projection_multiplier_expr,
+            &preset.screen_offset_x_expr,
+            &preset.screen_offset_y_expr,
+        ];
+        if exprs.iter().all(|expr| expr.trim().is_empty()) {
+            return std::borrow::Cow::Borrowed(preset);
+        }
+        let mut resolved = preset.clone();
+        let pid = frame.pid_for(&resolved.target_window).unwrap_or(0);
+        let value_type = resolved.value_type;
+        let pairs: [(&str, &mut f32); 11] = [
+            (&preset.horizontal_fov_expr, &mut resolved.horizontal_fov),
+            (&preset.yaw_offset_degrees_expr, &mut resolved.yaw_offset_degrees),
+            (&preset.pitch_offset_degrees_expr, &mut resolved.pitch_offset_degrees),
+            (&preset.pitch_multiplier_expr, &mut resolved.pitch_multiplier),
+            (&preset.direction_multiplier_expr, &mut resolved.direction_multiplier),
+            (&preset.target_vertical_offset_expr, &mut resolved.target_vertical_offset),
+            (&preset.height_scale_expr, &mut resolved.height_scale),
+            (
+                &preset.horizontal_projection_multiplier_expr,
+                &mut resolved.horizontal_projection_multiplier,
+            ),
+            (
+                &preset.vertical_projection_multiplier_expr,
+                &mut resolved.vertical_projection_multiplier,
+            ),
+            (&preset.screen_offset_x_expr, &mut resolved.screen_offset_x),
+            (&preset.screen_offset_y_expr, &mut resolved.screen_offset_y),
+        ];
+        for (expr, slot) in pairs {
+            let expr = expr.trim();
+            if expr.is_empty() {
+                continue;
+            }
+            if let Ok(value) = frame.read_value(pid, expr, value_type)
+                && value.is_finite()
+            {
+                *slot = value;
+            }
+        }
+        std::borrow::Cow::Owned(resolved)
     }
 
     fn read_esp_view_inputs(
@@ -27416,8 +27493,9 @@ mod windows_overlay {
         preset: &crate::model::EspPreset,
         frame: &mut EspReadFrame,
     ) -> Result<([f32; 3], [f32; 3], f32, f32), String> {
-        let (pid, camera, yaw, pitch, _) = read_esp_view_inputs(preset, frame)?;
-        let (target, _, _) = read_esp_targets(preset, frame, pid)?
+        let preset = resolve_esp_dynamic_preset(preset, frame);
+        let (pid, camera, yaw, pitch, _) = read_esp_view_inputs(&preset, frame)?;
+        let (target, _, _) = read_esp_targets(&preset, frame, pid)?
             .into_iter()
             .next()
             .ok_or_else(|| "Entity List contains no readable position".to_owned())?;
@@ -36474,6 +36552,27 @@ mod windows_overlay {
             step.action = MacroAction::DisableEspPreset;
             execute_hold_abort_step(1, &step, AbortStepKind::PressStop);
             assert!(!HOOK_STATE.lock().esp_presets[0].enabled);
+        }
+
+        #[test]
+        fn esp_dynamic_preset_resolves_variable_and_math_expressions() {
+            let _lock = TEST_MUTEX.lock();
+            crate::overlay::math_expr::set_variable_value("esp_test_fov_rad", 0.95993);
+            crate::overlay::math_expr::set_variable_value("esp_test_yaw_off", -45.0);
+            crate::overlay::math_expr::set_variable_value("esp_test_scale", 1.5);
+
+            let mut preset = crate::model::EspPreset::new(778);
+            preset.horizontal_fov_expr = "{esp_test_fov_rad}".to_owned();
+            preset.yaw_offset_degrees_expr = "{esp_test_yaw_off} + 90".to_owned();
+            preset.pitch_multiplier_expr = "{esp_test_scale} * 2".to_owned();
+            preset.screen_offset_x_expr = "12.5".to_owned();
+
+            let mut frame = EspReadFrame::default();
+            let resolved = resolve_esp_dynamic_preset(&preset, &mut frame);
+            assert!((resolved.horizontal_fov - 0.95993).abs() < 1e-5);
+            assert!((resolved.yaw_offset_degrees - 45.0).abs() < 1e-5);
+            assert!((resolved.pitch_multiplier - 3.0).abs() < 1e-5);
+            assert!((resolved.screen_offset_x - 12.5).abs() < 1e-5);
         }
 
         #[test]

@@ -1,7 +1,7 @@
 use eframe::egui::{self, Button, Color32, ComboBox, DragValue, Frame, Grid, RichText, TextEdit};
 
 use crate::model::{
-    EspAngleUnit, EspMarkerKind, EspMarkerSource, EspOrientationSource,
+    EspAngleUnit, EspFovMode, EspMarkerKind, EspMarkerSource, EspOrientationSource,
     EspPitchInput, EspPreset, MemoryValueType, RgbaColor,
 };
 
@@ -1903,7 +1903,31 @@ impl CrosshairApp {
                                         });
                                     ui.add_space(4.0);
                                     ui.label("FOV:");
-                                    ui.add(DragValue::new(&mut preset.horizontal_fov).speed(1.0).range(1.0..=179.0));
+                                    ComboBox::from_id_salt(("esp_fov_mode", preset.id))
+                                        .width(58.0)
+                                        .selected_text(match preset.fov_mode {
+                                            EspFovMode::HorizontalDeg => "H°",
+                                            EspFovMode::VerticalDeg => "V°",
+                                            EspFovMode::VerticalRad => "V rad",
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut preset.fov_mode, EspFovMode::HorizontalDeg, "H° (Horiz deg)");
+                                            ui.selectable_value(&mut preset.fov_mode, EspFovMode::VerticalDeg, "V° (Vert deg)");
+                                            ui.selectable_value(&mut preset.fov_mode, EspFovMode::VerticalRad, "V rad (Vert rad)");
+                                        });
+                                    let (fov_speed, fov_range) = match preset.fov_mode {
+                                        EspFovMode::VerticalRad => (0.005, 0.01..=3.12),
+                                        _ => (1.0, 1.0..=179.0),
+                                    };
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_fov_expr", preset.id),
+                                        &mut preset.horizontal_fov,
+                                        &mut preset.horizontal_fov_expr,
+                                        fov_speed,
+                                        fov_range,
+                                        "",
+                                    );
                                 });
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -1950,10 +1974,19 @@ impl CrosshairApp {
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label("Yaw offset:").on_hover_text("Use this when marker is consistently rotated left/right.");
-                                    ui.add(DragValue::new(&mut preset.yaw_offset_degrees).speed(1.0).range(-360.0..=360.0).suffix("°"));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_yaw_off_expr", preset.id),
+                                        &mut preset.yaw_offset_degrees,
+                                        &mut preset.yaw_offset_degrees_expr,
+                                        1.0,
+                                        -360.0..=360.0,
+                                        "°",
+                                    );
                                     for value in [-180.0, -90.0, 0.0, 90.0, 180.0] {
                                         if ui.small_button(format!("{value:+.0}")).clicked() {
                                             preset.yaw_offset_degrees = value;
+                                            preset.yaw_offset_degrees_expr.clear();
                                         }
                                     }
                                 });
@@ -1972,57 +2005,137 @@ impl CrosshairApp {
                                             ui.selectable_value(&mut preset.pitch_input, EspPitchInput::TangentComponent, "Slope component (atan)");
                                         });
                                     ui.label("Scale:");
-                                    ui.add(DragValue::new(&mut preset.pitch_multiplier).speed(0.01).range(0.0..=10.0));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_pitch_scale_expr", preset.id),
+                                        &mut preset.pitch_multiplier,
+                                        &mut preset.pitch_multiplier_expr,
+                                        0.01,
+                                        0.0..=10.0,
+                                        "",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.pitch_multiplier = 1.0;
+                                        preset.pitch_multiplier_expr.clear();
                                     }
                                     ui.label("Offset:");
-                                    ui.add(DragValue::new(&mut preset.pitch_offset_degrees).speed(1.0).range(-180.0..=180.0).suffix("°"));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_pitch_off_expr", preset.id),
+                                        &mut preset.pitch_offset_degrees,
+                                        &mut preset.pitch_offset_degrees_expr,
+                                        1.0,
+                                        -180.0..=180.0,
+                                        "°",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.pitch_offset_degrees = 0.0;
+                                        preset.pitch_offset_degrees_expr.clear();
                                     }
                                 });
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label("Dir B/A ratio:");
-                                    ui.add(DragValue::new(&mut preset.direction_multiplier).speed(0.001).range(0.0001..=100.0));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_dir_ratio_expr", preset.id),
+                                        &mut preset.direction_multiplier,
+                                        &mut preset.direction_multiplier_expr,
+                                        0.001,
+                                        0.0001..=100.0,
+                                        "",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.direction_multiplier = 1.0;
+                                        preset.direction_multiplier_expr.clear();
                                     }
                                     ui.add_space(4.0);
                                     ui.label("Target height:");
-                                    ui.add(DragValue::new(&mut preset.target_vertical_offset).speed(1.0).range(-10000.0..=10000.0));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_target_h_expr", preset.id),
+                                        &mut preset.target_vertical_offset,
+                                        &mut preset.target_vertical_offset_expr,
+                                        1.0,
+                                        -10000.0..=10000.0,
+                                        "",
+                                    );
                                     ui.add_space(4.0);
                                     ui.label("Height scale:");
-                                    ui.add(DragValue::new(&mut preset.height_scale).speed(0.001).range(0.0001..=100.0));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_h_scale_expr", preset.id),
+                                        &mut preset.height_scale,
+                                        &mut preset.height_scale_expr,
+                                        0.001,
+                                        0.0001..=100.0,
+                                        "",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.height_scale = 1.0;
+                                        preset.height_scale_expr.clear();
                                     }
                                 });
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label("H proj scale:");
-                                    ui.add(DragValue::new(&mut preset.horizontal_projection_multiplier).speed(0.01).range(0.0..=10.0));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_hproj_expr", preset.id),
+                                        &mut preset.horizontal_projection_multiplier,
+                                        &mut preset.horizontal_projection_multiplier_expr,
+                                        0.01,
+                                        0.0..=10.0,
+                                        "",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.horizontal_projection_multiplier = 1.0;
+                                        preset.horizontal_projection_multiplier_expr.clear();
                                     }
                                     ui.add_space(4.0);
                                     ui.label("V proj scale:");
-                                    ui.add(DragValue::new(&mut preset.vertical_projection_multiplier).speed(0.01).range(0.0..=10.0));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_vproj_expr", preset.id),
+                                        &mut preset.vertical_projection_multiplier,
+                                        &mut preset.vertical_projection_multiplier_expr,
+                                        0.01,
+                                        0.0..=10.0,
+                                        "",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.vertical_projection_multiplier = 1.0;
+                                        preset.vertical_projection_multiplier_expr.clear();
                                     }
                                 });
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label("Screen offset:");
                                     ui.label("X");
-                                    ui.add(DragValue::new(&mut preset.screen_offset_x).speed(1.0).range(-10000.0..=10000.0).suffix(" px"));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_scr_x_expr", preset.id),
+                                        &mut preset.screen_offset_x,
+                                        &mut preset.screen_offset_x_expr,
+                                        1.0,
+                                        -10000.0..=10000.0,
+                                        " px",
+                                    );
                                     ui.label("Y");
-                                    ui.add(DragValue::new(&mut preset.screen_offset_y).speed(1.0).range(-10000.0..=10000.0).suffix(" px"));
+                                    esp_numeric_expr_control(
+                                        ui,
+                                        ("esp_scr_y_expr", preset.id),
+                                        &mut preset.screen_offset_y,
+                                        &mut preset.screen_offset_y_expr,
+                                        1.0,
+                                        -10000.0..=10000.0,
+                                        " px",
+                                    );
                                     if ui.small_button("Reset").clicked() {
                                         preset.screen_offset_x = 0.0;
                                         preset.screen_offset_y = 0.0;
+                                        preset.screen_offset_x_expr.clear();
+                                        preset.screen_offset_y_expr.clear();
                                     }
                                 });
                             });
@@ -2048,8 +2161,20 @@ impl CrosshairApp {
                                         preset.screen_offset_x = 0.0;
                                         preset.screen_offset_y = 0.0;
                                         preset.horizontal_fov = 90.0;
+                                        preset.fov_mode = EspFovMode::HorizontalDeg;
                                         preset.vertical_projection_multiplier = 1.0;
                                         preset.horizontal_projection_multiplier = 1.0;
+                                        preset.horizontal_fov_expr.clear();
+                                        preset.yaw_offset_degrees_expr.clear();
+                                        preset.pitch_offset_degrees_expr.clear();
+                                        preset.pitch_multiplier_expr.clear();
+                                        preset.direction_multiplier_expr.clear();
+                                        preset.target_vertical_offset_expr.clear();
+                                        preset.height_scale_expr.clear();
+                                        preset.horizontal_projection_multiplier_expr.clear();
+                                        preset.vertical_projection_multiplier_expr.clear();
+                                        preset.screen_offset_x_expr.clear();
+                                        preset.screen_offset_y_expr.clear();
                                         preset.entity_distance_filter_enabled = false;
                                         preset.entity_distance_min = 0.0;
                                         preset.entity_distance_max = 100.0;
@@ -2520,6 +2645,53 @@ fn read_esp_f32_from_address(
         }
         crate::model::MemoryValueType::F64 => {
             bytes.get(0..8).and_then(|b| b.try_into().ok()).map(|b| f64::from_le_bytes(b) as f32)
+        }
+    }
+}
+
+fn esp_numeric_expr_control(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut f32,
+    expr: &mut String,
+    speed: f64,
+    range: std::ops::RangeInclusive<f32>,
+    suffix: &str,
+) {
+    let active = !expr.trim().is_empty();
+    let toggle_id = ui.make_persistent_id(id_salt).with("fx");
+    let show_expr = ui.data_mut(|d| {
+        let state = d.get_temp::<bool>(toggle_id).unwrap_or(active);
+        if active && !state {
+            d.insert_temp(toggle_id, true);
+            true
+        } else {
+            state
+        }
+    });
+    if show_expr {
+        ui.add(
+            TextEdit::singleline(expr)
+                .desired_width(92.0)
+                .hint_text("{var} or [addr]"),
+        )
+        .on_hover_text("Dynamic expression: {var}, math, or [symbol+offset]. Click fx* to switch back.");
+    } else {
+        let mut drag = DragValue::new(value).speed(speed).range(range);
+        if !suffix.is_empty() {
+            drag = drag.suffix(suffix);
+        }
+        ui.add(drag);
+    }
+    if ui
+        .small_button(if show_expr { "fx*" } else { "fx" })
+        .on_hover_text("Toggle {var} / [mem] expression input")
+        .clicked()
+    {
+        let next = !show_expr;
+        ui.data_mut(|d| d.insert_temp(toggle_id, next));
+        if !next {
+            expr.clear();
         }
     }
 }
