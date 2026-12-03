@@ -293,8 +293,20 @@ mod windows_overlay {
 
     static ANDROID_BRIDGE_CONTEXT: Lazy<Mutex<AndroidBridgeMacroContext>> =
         Lazy::new(|| Mutex::new(AndroidBridgeMacroContext::default()));
+    static ANDROID_BRIDGE_CONTEXTS_BY_TARGET: Lazy<Mutex<HashMap<String, AndroidBridgeMacroContext>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+    static HOST_PID_TO_ADB_TARGET: Lazy<Mutex<HashMap<u32, (String, Instant)>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
 
     pub(crate) fn set_android_bridge_context(ctx: AndroidBridgeMacroContext) {
+        if ctx.is_connected && !ctx.selected_target.is_empty() {
+            ANDROID_BRIDGE_CONTEXTS_BY_TARGET
+                .lock()
+                .insert(ctx.selected_target.clone(), ctx.clone());
+        } else {
+            ANDROID_BRIDGE_CONTEXTS_BY_TARGET.lock().clear();
+            HOST_PID_TO_ADB_TARGET.lock().clear();
+        }
         *ANDROID_BRIDGE_CONTEXT.lock() = ctx;
     }
 
@@ -33958,17 +33970,35 @@ mod windows_overlay {
         parse_memory_address(&text).map(|address| (pid, address))
     }
 
+    fn resolve_android_hva_if_trusted(
+        host_pid: u32,
+        address: usize,
+        delta: Option<isize>,
+        adb_target: &str,
+    ) -> Option<usize> {
+        if host_pid == 0 {
+            return None;
+        }
+        let matches_global = ANDROID_BRIDGE_CONTEXT.lock().selected_target == adb_target;
+        if delta.is_none() && !matches_global {
+            return None;
+        }
+        crate::android_perf_watch::resolve_guest_to_host_if_readable(host_pid, address, delta)
+    }
+
     fn read_macro_memory_value(
         pid: u32,
         address: usize,
         value_type: crate::model::MemoryValueType,
     ) -> Option<String> {
-        if let Ok(v) = crate::process_memory::read_value(pid, address, value_type) {
-            return Some(v);
+        if pid != 0 && !is_emulator_host_pid(pid) {
+            if let Ok(v) = crate::process_memory::read_value(pid, address, value_type) {
+                return Some(v);
+            }
         }
         let (android_pid, adb_path, adb_target, delta) =
             ensure_android_bridge_context_for_macro(pid, false)?;
-        if let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(pid, address, delta) {
+        if let Some(hva) = resolve_android_hva_if_trusted(pid, address, delta, &adb_target) {
             if let Ok(v) = crate::process_memory::read_value(pid, hva, value_type) {
                 return Some(v);
             }
@@ -33985,12 +34015,14 @@ mod windows_overlay {
     }
 
     fn read_macro_memory_bytes_raw(pid: u32, address: usize, width: usize) -> Option<Vec<u8>> {
-        if let Ok(orig) = crate::process_memory::read_memory_bytes(pid, address, width) {
-            return Some(orig);
+        if pid != 0 && !is_emulator_host_pid(pid) {
+            if let Ok(orig) = crate::process_memory::read_memory_bytes(pid, address, width) {
+                return Some(orig);
+            }
         }
         let (android_pid, adb_path, adb_target, delta) =
             ensure_android_bridge_context_for_macro(pid, false)?;
-        if let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(pid, address, delta) {
+        if let Some(hva) = resolve_android_hva_if_trusted(pid, address, delta, &adb_target) {
             if let Ok(orig) = crate::process_memory::read_memory_bytes(pid, hva, width) {
                 return Some(orig);
             }
@@ -34005,13 +34037,15 @@ mod windows_overlay {
     }
 
     fn write_macro_memory_bytes(pid: u32, address: usize, bytes: &[u8]) {
-        if crate::process_memory::write_code_bytes(pid, address, bytes).is_ok() {
-            return;
+        if pid != 0 && !is_emulator_host_pid(pid) {
+            if crate::process_memory::write_code_bytes(pid, address, bytes).is_ok() {
+                return;
+            }
         }
         if let Some((android_pid, adb_path, adb_target, delta)) =
             ensure_android_bridge_context_for_macro(pid, false)
         {
-            if let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(pid, address, delta) {
+            if let Some(hva) = resolve_android_hva_if_trusted(pid, address, delta, &adb_target) {
                 if crate::process_memory::write_code_bytes(pid, hva, bytes).is_ok() {
                     return;
                 }
@@ -34282,7 +34316,10 @@ mod windows_overlay {
         }
 
         let width = value.value_type().width();
-        if crate::process_memory::write_scan_value(pid, address, value).is_err() {
+        if pid == 0
+            || is_emulator_host_pid(pid)
+            || crate::process_memory::write_scan_value(pid, address, value).is_err()
+        {
             write_macro_memory_bytes(pid, address, &value.bytes()[..width]);
         }
     }
@@ -34532,6 +34569,9 @@ mod windows_overlay {
         if pid == 0 {
             return false;
         }
+        if HOST_PID_TO_ADB_TARGET.lock().contains_key(&pid) {
+            return true;
+        }
         crate::memory_debugger::debugger::list_processes()
             .ok()
             .is_some_and(|list| {
@@ -34547,31 +34587,202 @@ mod windows_overlay {
             || (host_is_emulator && m.eq_ignore_ascii_case("[dynamic]"))
     }
 
+    /// Parses `MuMuManager.exe info -v all` JSON output into `(vm_host_pid, adb_target)` pairs.
+    pub(crate) fn parse_mumu_manager_vm_targets(json_text: &str) -> Vec<(u32, String)> {
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(json_text.trim()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let collect_vm = |vm: &serde_json::Value, out: &mut Vec<(u32, String)>| {
+            let Some(pid) = vm.get("pid").and_then(|v| v.as_u64()).filter(|&p| p > 0) else {
+                return;
+            };
+            let Some(port) = vm.get("adb_port").and_then(|v| v.as_u64()).filter(|&p| p > 0) else {
+                return;
+            };
+            let started = vm
+                .get("is_android_started")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !started {
+                return;
+            }
+            let ip = vm
+                .get("adb_host_ip")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1");
+            out.push((pid as u32, format!("{ip}:{port}")));
+        };
+
+        if let Some(map) = root.as_object() {
+            if map.contains_key("pid") && map.contains_key("adb_port") {
+                collect_vm(&root, &mut out);
+            } else {
+                for vm in map.values() {
+                    collect_vm(vm, &mut out);
+                }
+            }
+        } else if let Some(arr) = root.as_array() {
+            for vm in arr {
+                collect_vm(vm, &mut out);
+            }
+        }
+        out
+    }
+
+    fn find_mumu_manager_executable(adb_path: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        if let Some(adb) = adb_path {
+            for anc in adb.ancestors() {
+                let cand = anc.join("nx_main").join("MuMuManager.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+                let direct = anc.join("MuMuManager.exe");
+                if direct.is_file() {
+                    return Some(direct);
+                }
+            }
+        }
+        for path in [
+            r"D:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe",
+            r"C:\Program Files\Netease\MuMuPlayer\nx_main\MuMuManager.exe",
+            r"D:\Program Files\Netease\MuMu Player 12\nx_main\MuMuManager.exe",
+            r"C:\Program Files\Netease\MuMu Player 12\nx_main\MuMuManager.exe",
+        ] {
+            let p = std::path::PathBuf::from(path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn resolve_adb_target_for_host_pid(
+        host_pid: u32,
+        adb_path: Option<&std::path::Path>,
+    ) -> Option<String> {
+        if host_pid == 0 {
+            return None;
+        }
+        {
+            let cache = HOST_PID_TO_ADB_TARGET.lock();
+            if let Some((target, cached_at)) = cache.get(&host_pid)
+                && cached_at.elapsed() < Duration::from_secs(10)
+            {
+                return Some(target.clone());
+            }
+        }
+        let mgr = find_mumu_manager_executable(adb_path)?;
+        let mut cmd = std::process::Command::new(&mgr);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.args(["info", "-v", "all"]).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mappings = parse_mumu_manager_vm_targets(&stdout);
+        if mappings.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let mut found = None;
+        let mut cache = HOST_PID_TO_ADB_TARGET.lock();
+        for (vm_pid, target) in mappings {
+            if vm_pid == host_pid {
+                found = Some(target.clone());
+            }
+            cache.insert(vm_pid, (target, now));
+        }
+        found
+    }
+
+    fn is_android_pid_alive(
+        adb_path: &std::path::Path,
+        target: &str,
+        android_pid: u32,
+    ) -> bool {
+        crate::android_perf_watch::read_guest_memory_bytes(
+            adb_path,
+            target,
+            android_pid,
+            0x400000,
+            1,
+        )
+        .is_some()
+            || crate::android_bridge::list_android_processes(adb_path, target)
+                .ok()
+                .is_some_and(|procs| procs.iter().any(|p| p.pid == android_pid))
+    }
+
     fn ensure_android_bridge_context_for_macro(
         host_pid: u32,
         force_android: bool,
     ) -> Option<(u32, std::path::PathBuf, String, Option<isize>)> {
-        let ctx = ANDROID_BRIDGE_CONTEXT.lock().clone();
+        let global_ctx = ANDROID_BRIDGE_CONTEXT.lock().clone();
+        if let Some(target) = resolve_adb_target_for_host_pid(host_pid, global_ctx.adb_path.as_deref()) {
+            let cached = ANDROID_BRIDGE_CONTEXTS_BY_TARGET
+                .lock()
+                .get(&target)
+                .cloned()
+                .or_else(|| {
+                    (global_ctx.is_connected && global_ctx.selected_target == target)
+                        .then_some(global_ctx.clone())
+                });
+            if let Some(tctx) = cached
+                && tctx.is_connected
+                && let (Some(android_pid), Some(adb_path)) = (tctx.selected_pid, tctx.adb_path.clone())
+                && (!force_android || is_android_pid_alive(&adb_path, &target, android_pid))
+            {
+                return Some((android_pid, adb_path, target, tctx.delta));
+            }
+
+            let adb_path = global_ctx
+                .adb_path
+                .clone()
+                .or_else(crate::android_bridge::find_adb_executable)?;
+            let devices = crate::android_bridge::adb_list_devices(&adb_path).unwrap_or_default();
+            if !devices.iter().any(|d| d == &target) {
+                let _ = crate::android_bridge::adb_connect(&adb_path, &target);
+            }
+            crate::android_perf_watch::ensure_adb_root(&adb_path, &target);
+            let procs = crate::android_bridge::list_android_processes(&adb_path, &target).ok()?;
+            let android_pid = procs
+                .iter()
+                .find(|p| p.is_user_app)
+                .or_else(|| procs.first())?
+                .pid;
+            let delta = (global_ctx.selected_target == target)
+                .then_some(global_ctx.delta)
+                .flatten();
+            let new_ctx = AndroidBridgeMacroContext {
+                is_connected: true,
+                adb_path: Some(adb_path.clone()),
+                selected_target: target.clone(),
+                selected_pid: Some(android_pid),
+                delta,
+            };
+            ANDROID_BRIDGE_CONTEXTS_BY_TARGET
+                .lock()
+                .insert(target.clone(), new_ctx.clone());
+            if !global_ctx.is_connected {
+                *ANDROID_BRIDGE_CONTEXT.lock() = new_ctx;
+            }
+            return Some((android_pid, adb_path, target, delta));
+        }
+
+        let ctx = global_ctx;
         if ctx.is_connected
             && let (Some(android_pid), Some(adb_path)) = (ctx.selected_pid, ctx.adb_path.clone())
             && !ctx.selected_target.is_empty()
         {
-            if !force_android {
-                return Some((android_pid, adb_path, ctx.selected_target, ctx.delta));
-            }
-            // Verify Android game PID is still alive (user may have restarted the game cleanly).
-            let alive = crate::android_perf_watch::read_guest_memory_bytes(
-                &adb_path,
-                &ctx.selected_target,
-                android_pid,
-                0x400000,
-                1,
-            )
-            .is_some()
-                || crate::android_bridge::list_android_processes(&adb_path, &ctx.selected_target)
-                    .ok()
-                    .is_some_and(|procs| procs.iter().any(|p| p.pid == android_pid));
-            if alive {
+            if !force_android || is_android_pid_alive(&adb_path, &ctx.selected_target, android_pid) {
                 return Some((android_pid, adb_path, ctx.selected_target, ctx.delta));
             }
         }
@@ -34609,13 +34820,17 @@ mod windows_overlay {
             .or_else(|| procs.first())?
             .pid;
 
-        *ANDROID_BRIDGE_CONTEXT.lock() = AndroidBridgeMacroContext {
+        let new_ctx = AndroidBridgeMacroContext {
             is_connected: true,
             adb_path: Some(adb_path.clone()),
             selected_target: target.clone(),
             selected_pid: Some(android_pid),
             delta: ctx.delta,
         };
+        ANDROID_BRIDGE_CONTEXTS_BY_TARGET
+            .lock()
+            .insert(target.clone(), new_ctx.clone());
+        *ANDROID_BRIDGE_CONTEXT.lock() = new_ctx;
         Some((android_pid, adb_path, target, ctx.delta))
     }
 
@@ -34665,19 +34880,16 @@ mod windows_overlay {
     ) -> Option<(u32, usize)> {
         let (module, offset, offsets) = parse_android_pointer_target(text)
             .or_else(|| parse_android_pointer_target(clean))?;
+        let host_pid = pid.unwrap_or(0);
         let (android_pid, adb_path, adb_target, _) =
-            ensure_android_bridge_context_for_macro(pid.unwrap_or(0), true)?;
-        let mut addr = resolve_android_module_gva_opt(
+            ensure_android_bridge_context_for_macro(host_pid, true)?;
+        let (active_pid, mut addr) = resolve_android_module_gva_for_target(
             &adb_path,
             &adb_target,
             android_pid,
             module,
             offset,
         )?;
-        let active_pid = ANDROID_BRIDGE_CONTEXT
-            .lock()
-            .selected_pid
-            .unwrap_or(android_pid);
         for off in offsets {
             let ptr_bytes = crate::android_perf_watch::read_guest_memory_bytes(
                 &adb_path,
@@ -34692,7 +34904,7 @@ mod windows_overlay {
             }
             addr = raw_ptr.checked_add_signed(off)?;
         }
-        Some((0, addr))
+        Some((host_pid, addr))
     }
 
     /// Splits `<global.path>` on `.` outside `[...]` brackets so `[sub.lua.path]` keys stay intact.
@@ -34849,12 +35061,7 @@ mod windows_overlay {
         addr: usize,
         bytes: &[u8],
     ) -> bool {
-        if host_pid != 0
-            && let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(
-                host_pid,
-                addr,
-                bridge_delta,
-            )
+        if let Some(hva) = resolve_android_hva_if_trusted(host_pid, addr, bridge_delta, adb_target)
             && crate::process_memory::write_code_bytes(host_pid, hva, bytes).is_ok()
         {
             return true;
@@ -34890,12 +35097,7 @@ mod windows_overlay {
         addr: usize,
         len: usize,
     ) -> Option<Vec<u8>> {
-        if host_pid != 0
-            && let Some(hva) = crate::android_perf_watch::resolve_guest_to_host_if_readable(
-                host_pid,
-                addr,
-                bridge_delta,
-            )
+        if let Some(hva) = resolve_android_hva_if_trusted(host_pid, addr, bridge_delta, adb_target)
             && let Ok(bytes) = crate::process_memory::read_memory_bytes(host_pid, hva, len)
             && bytes.len() >= len
         {
@@ -35113,33 +35315,12 @@ mod windows_overlay {
         write_spec: Option<(f64, bool, Option<u32>)>,
     ) -> Option<f64> {
         let host_pid = pid.unwrap_or(0);
-        let ctx_before = ANDROID_BRIDGE_CONTEXT.lock().clone();
-        let have_ctx = ctx_before.is_connected
-            && ctx_before.selected_pid.is_some()
-            && ctx_before.adb_path.is_some()
-            && !ctx_before.selected_target.is_empty();
-        let (android_pid, adb_path, adb_target, bridge_delta, pre_resolved_ptr_addr) = if have_ctx {
-            (
-                ctx_before.selected_pid?,
-                ctx_before.adb_path?,
-                ctx_before.selected_target,
-                ctx_before.delta,
-                None,
-            )
-        } else {
-            let (_, ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
-            let (apid, apath, atarget, delta) =
-                ensure_android_bridge_context_for_macro(host_pid, false)?;
-            (apid, apath, atarget, delta, Some(ptr_addr))
-        };
-        let mut active_pid = ANDROID_BRIDGE_CONTEXT
-            .lock()
-            .selected_pid
-            .unwrap_or(android_pid);
+        let (mut active_pid, adb_path, adb_target, bridge_delta) =
+            ensure_android_bridge_context_for_macro(host_pid, false)?;
 
         let mut path_cache_key = (
             active_pid,
-            format!("{ptr_target}|{}", path_segs.join(".")),
+            format!("{adb_target}::{ptr_target}|{}", path_segs.join(".")),
         );
         let cached_path = { ANDROID_LUA_PATH_CACHE.lock().get(&path_cache_key).cloned() };
         if let Some(cached) = cached_path {
@@ -35175,24 +35356,22 @@ mod windows_overlay {
             }
         }
 
-        let mut root_cache_key = (active_pid, ptr_target.to_string());
+        let mut root_cache_key = (active_pid, format!("{adb_target}::{ptr_target}"));
         let cached_root = { ANDROID_LUA_ROOT_CACHE.lock().get(&root_cache_key).copied() };
         let pre_ptr = if cached_root.is_some() {
             None
         } else {
-            let ptr_addr = match pre_resolved_ptr_addr {
-                Some(addr) => addr,
-                None => resolve_android_memory_target(pid, ptr_target, ptr_target)?.1,
-            };
-            // Re-read selected_pid because module lookup may switch to the owning app PID.
-            active_pid = ANDROID_BRIDGE_CONTEXT
+            let (_, ptr_addr) = resolve_android_memory_target(pid, ptr_target, ptr_target)?;
+            // Refresh owning active_pid for this adb_target in case module lookup switched PIDs.
+            active_pid = ANDROID_BRIDGE_CONTEXTS_BY_TARGET
                 .lock()
-                .selected_pid
+                .get(&adb_target)
+                .and_then(|c| c.selected_pid)
                 .unwrap_or(active_pid);
-            root_cache_key = (active_pid, ptr_target.to_string());
+            root_cache_key = (active_pid, format!("{adb_target}::{ptr_target}"));
             path_cache_key = (
                 active_pid,
-                format!("{ptr_target}|{}", path_segs.join(".")),
+                format!("{adb_target}::{ptr_target}|{}", path_segs.join(".")),
             );
             Some(ptr_addr)
         };
@@ -35218,9 +35397,10 @@ mod windows_overlay {
             let lua_state_ptr_addr = pre_ptr?;
             let lua_state = read_u64(lua_state_ptr_addr)?;
             if lua_state < 0x10000 {
+                let target_prefix = format!("{adb_target}::");
                 ANDROID_MODULE_BASE_CACHE
                     .lock()
-                    .retain(|(p, _), _| *p != active_pid);
+                    .retain(|(p, k), _| *p != active_pid || !k.starts_with(&target_prefix));
                 return None;
             }
             let l_g = read_u64(lua_state + 0x18)?;
@@ -35580,6 +35760,17 @@ mod windows_overlay {
         module: &str,
         offset: usize,
     ) -> Option<usize> {
+        resolve_android_module_gva_for_target(adb_path, adb_target, android_pid, module, offset)
+            .map(|(_, addr)| addr)
+    }
+
+    fn resolve_android_module_gva_for_target(
+        adb_path: &std::path::Path,
+        adb_target: &str,
+        android_pid: u32,
+        module: &str,
+        offset: usize,
+    ) -> Option<(u32, usize)> {
         let mod_name = module
             .trim()
             .strip_prefix("Android::")
@@ -35588,7 +35779,7 @@ mod windows_overlay {
         if mod_name.is_empty() {
             return None;
         }
-        let mod_key = mod_name.to_ascii_lowercase();
+        let mod_key = format!("{adb_target}::{}", mod_name.to_ascii_lowercase());
         let cached_base = {
             ANDROID_MODULE_BASE_CACHE
                 .lock()
@@ -35596,7 +35787,7 @@ mod windows_overlay {
                 .copied()
         };
         if let Some(base) = cached_base {
-            return Some(base.saturating_add(offset));
+            return Some((android_pid, base.saturating_add(offset)));
         }
 
         let find_in_pid = |p: u32| -> Option<usize> {
@@ -35611,7 +35802,7 @@ mod windows_overlay {
             Some(base.saturating_add(offset))
         };
         if let Some(addr) = find_in_pid(android_pid) {
-            return Some(addr);
+            return Some((android_pid, addr));
         }
 
         // Fallback: find the owning user-app PID in a single shell scan instead of N map fetches.
@@ -35624,6 +35815,18 @@ mod windows_overlay {
         if candidate_pids.is_empty() {
             return None;
         }
+        let update_owner_pid = |owner_pid: u32| {
+            if let Some(entry) = ANDROID_BRIDGE_CONTEXTS_BY_TARGET
+                .lock()
+                .get_mut(adb_target)
+            {
+                entry.selected_pid = Some(owner_pid);
+            }
+            let mut ctx = ANDROID_BRIDGE_CONTEXT.lock();
+            if ctx.selected_target == adb_target {
+                ctx.selected_pid = Some(owner_pid);
+            }
+        };
         let safe_mod: String = mod_name
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -35641,16 +35844,14 @@ mod windows_overlay {
                 && let Ok(owner_pid) = found.trim().parse::<u32>()
                 && let Some(addr) = find_in_pid(owner_pid)
             {
-                let mut ctx = ANDROID_BRIDGE_CONTEXT.lock();
-                ctx.selected_pid = Some(owner_pid);
-                return Some(addr);
+                update_owner_pid(owner_pid);
+                return Some((owner_pid, addr));
             }
         }
         for p in candidate_pids {
             if let Some(addr) = find_in_pid(p) {
-                let mut ctx = ANDROID_BRIDGE_CONTEXT.lock();
-                ctx.selected_pid = Some(p);
-                return Some(addr);
+                update_owner_pid(p);
+                return Some((p, addr));
             }
         }
         None
@@ -44939,6 +45140,31 @@ mod tests {
         set_variable_value("tgt_cnt", 5.0);
         assert!(!evaluate_if_condition(&step));
         let _ = evaluate_math_expression_f64("window.client_x(Android 2)");
+    }
+
+    #[test]
+    fn parse_mumu_manager_vm_targets_maps_running_vms() {
+        use super::windows_overlay::parse_mumu_manager_vm_targets;
+
+        let json = r#"{
+            "0": {"pid": 12176, "adb_host_ip": "127.0.0.1", "adb_port": 16384, "is_android_started": true},
+            "1": {"pid": 12316, "adb_host_ip": "127.0.0.1", "adb_port": 16416, "is_android_started": true},
+            "2": {"pid": 3488, "adb_host_ip": "127.0.0.1", "adb_port": 16448, "is_android_started": true},
+            "3": {"pid": 5304, "adb_host_ip": "", "adb_port": 16480, "is_android_started": true},
+            "4": {"pid": 9999, "adb_host_ip": "127.0.0.1", "adb_port": 16512, "is_android_started": false}
+        }"#;
+        let parsed = parse_mumu_manager_vm_targets(json);
+        assert_eq!(parsed.len(), 4);
+        assert!(parsed.contains(&(12176, "127.0.0.1:16384".to_string())));
+        assert!(parsed.contains(&(12316, "127.0.0.1:16416".to_string())));
+        assert!(parsed.contains(&(3488, "127.0.0.1:16448".to_string())));
+        assert!(parsed.contains(&(5304, "127.0.0.1:16480".to_string())));
+
+        let single = r#"{"pid": 777, "adb_port": 16384, "is_android_started": true}"#;
+        assert_eq!(
+            parse_mumu_manager_vm_targets(single),
+            vec![(777, "127.0.0.1:16384".to_string())]
+        );
     }
 }
 
