@@ -27644,11 +27644,7 @@ mod windows_overlay {
         spec.entity_label_enabled = u8::from(preset.entity_label_enabled);
         spec.entity_label_value_type = encode_ingame_value_type(preset.entity_label_value_type);
         spec.entity_label_offset = preset.entity_label_offset;
-        let lbl_resolved = if preset.entity_label_format.contains('{') {
-            interpolate_variables(&preset.entity_label_format)
-        } else {
-            preset.entity_label_format.clone()
-        };
+        let lbl_resolved = interpolate_entity_label_template(&preset.entity_label_format);
         let lbl_bytes = lbl_resolved.as_bytes();
         let lbl_len = lbl_bytes.len().min(47);
         spec.entity_label_format[..lbl_len].copy_from_slice(&lbl_bytes[..lbl_len]);
@@ -29181,11 +29177,7 @@ mod windows_overlay {
             let label_raw = entity_label.unwrap_or_else(|| {
                 crate::model::format_entity_label(&preset.entity_label_format, None, entity_index)
             });
-            let text = if label_raw.contains('{') {
-                interpolate_variables(&label_raw)
-            } else {
-                label_raw
-            };
+            let text = interpolate_entity_label_template(&label_raw);
             if !text.is_empty() {
                 let lx = label_anchor.0 + preset.text_offset_x.round() as i32;
                 let ly = label_anchor.1 + preset.text_offset_y.round() as i32;
@@ -38149,6 +38141,8 @@ mod windows_overlay {
             assert_eq!(interpolate_variables("test {A+A}"), "test 1040");
             assert_eq!(interpolate_variables("test {A + B * 2}"), "test 540");
             assert_eq!(interpolate_variables("test {C}"), "test 0");
+            assert_eq!(interpolate_entity_label_template("{str}"), "{str}");
+            assert_eq!(interpolate_entity_label_template("{idx} {val} {str}"), "{idx} {val} {str}");
         }
 
         #[test]
@@ -42305,6 +42299,32 @@ mod windows_overlay {
             .filter(|(key, _)| hook_state.active_geometry_steps.contains_key(key))
             .map(|(_, shape)| shape.clone())
             .collect::<Vec<_>>()
+    }
+
+    fn interpolate_entity_label_template(fmt: &str) -> String {
+        if !fmt.contains('{') {
+            return fmt.to_owned();
+        }
+        // Preserve per-entity tokens ({str}, {idx}, {val*}) so undefined macro lookup never turns them into "0".
+        const TOKENS: [(&str, &str); 6] = [
+            ("{str}", "\x01STR\x02"),
+            ("{idx}", "\x01IDX\x02"),
+            ("{val}", "\x01VAL\x02"),
+            ("{val:.0}", "\x01VAL0\x02"),
+            ("{val:.1}", "\x01VAL1\x02"),
+            ("{val:.2}", "\x01VAL2\x02"),
+        ];
+        let mut s = fmt.to_owned();
+        for (tok, marker) in TOKENS {
+            s = s.replace(tok, marker);
+        }
+        if s.contains('{') {
+            s = interpolate_variables(&s);
+        }
+        for (tok, marker) in TOKENS {
+            s = s.replace(marker, tok);
+        }
+        s
     }
 
     fn resolve_variables_in_text(text: &str) -> String {
