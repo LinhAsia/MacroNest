@@ -54,6 +54,13 @@ pub enum EspFovMode {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum EspRenderMode {
+    #[default]
+    ExternalOverlay,
+    InGameHook,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum EspAutoScanMode {
     #[default]
     Stride,
@@ -201,6 +208,8 @@ pub struct EspPreset {
     pub horizontal_fov: f32,
     #[serde(default)]
     pub fov_mode: EspFovMode,
+    #[serde(default)]
+    pub render_mode: EspRenderMode,
     pub vertical_projection_multiplier: f32,
     pub horizontal_projection_multiplier: f32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -358,6 +367,7 @@ impl EspPreset {
             screen_offset_y: 0.0,
             horizontal_fov: 90.0,
             fov_mode: EspFovMode::HorizontalDeg,
+            render_mode: EspRenderMode::ExternalOverlay,
             vertical_projection_multiplier: 1.0,
             horizontal_projection_multiplier: 1.0,
             horizontal_fov_expr: String::new(),
@@ -2642,6 +2652,12 @@ mod tests {
 
         assert!((p_h.normalized_x - p_vd.normalized_x).abs() < 1e-4 && (p_h.normalized_y - p_vd.normalized_y).abs() < 1e-4);
         assert!((p_h.normalized_x - p_vr.normalized_x).abs() < 1e-4 && (p_h.normalized_y - p_vr.normalized_y).abs() < 1e-4);
+
+        let mut in_game = h_preset.clone();
+        in_game.render_mode = super::EspRenderMode::InGameHook;
+        let json = serde_json::to_string(&in_game).unwrap();
+        let parsed: EspPreset = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.render_mode, super::EspRenderMode::InGameHook);
     }
 }
 

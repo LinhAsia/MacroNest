@@ -14,6 +14,8 @@ const BUNDLED_ARDUINO_SERIAL_FIRMWARE: &[u8] = include_bytes!("../assets/firmwar
 #[cfg(windows)]
 const BUNDLED_NVENC_DLL: &[u8] = include_bytes!("../assets/bin/nvenc_d3d11.dll");
 #[cfg(all(windows, target_arch = "x86_64"))]
+const BUNDLED_INGAME_ESP_DLL: &[u8] = include_bytes!("../assets/bin/mn_ingame_esp64.dll");
+#[cfg(all(windows, target_arch = "x86_64"))]
 const BUNDLED_WINDIVERT_DLL: &[u8] = include_bytes!("../assets/bin/WinDivert64.dll");
 #[cfg(all(windows, target_arch = "x86_64"))]
 const BUNDLED_WINDIVERT_SYS: &[u8] = include_bytes!("../assets/bin/WinDivert64.sys");
@@ -49,6 +51,7 @@ pub struct AppPaths {
     pub game_capture_zip: PathBuf,
     pub graphics_hook64_dll: PathBuf,
     pub nvenc_dll: PathBuf,
+    pub ingame_esp_dll: PathBuf,
     pub windivert_dll: PathBuf,
     pub windivert_sys: PathBuf,
 }
@@ -116,6 +119,7 @@ impl AppPaths {
         let game_capture_zip = bin_dir.join("game_capture.zip");
         let graphics_hook64_dll = game_capture_dir.join("graphics-hook64.dll");
         let nvenc_dll = bin_dir.join("nvenc_d3d11.dll");
+        let ingame_esp_dll = bin_dir.join("mn_ingame_esp64.dll");
         let windivert_dir = bin_dir.join("windivert");
         let windivert_dll = windivert_dir.join("WinDivert64.dll");
         let windivert_sys = windivert_dir.join("WinDivert64.sys");
@@ -152,6 +156,7 @@ impl AppPaths {
             game_capture_zip,
             graphics_hook64_dll,
             nvenc_dll,
+            ingame_esp_dll,
             windivert_dll,
             windivert_sys,
         })
@@ -197,6 +202,12 @@ impl AppPaths {
         ensure_bundled_file(&self.arduino_firmware_hex, BUNDLED_ARDUINO_SERIAL_FIRMWARE)?;
         #[cfg(windows)]
         ensure_bundled_file(&self.nvenc_dll, BUNDLED_NVENC_DLL)?;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Err(err) = ensure_bundled_file(&self.ingame_esp_dll, BUNDLED_INGAME_ESP_DLL)
+            && !self.ingame_esp_dll.exists()
+        {
+            return Err(err);
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         self.ensure_windivert_runtime_files()?;
         Ok(())

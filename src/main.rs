@@ -37,6 +37,8 @@ pub mod il2cpp_dumper;
 #[cfg(windows)]
 pub mod nvenc;
 #[cfg(windows)]
+pub mod ingame_esp;
+#[cfg(windows)]
 pub mod speedhack;
 
 use anyhow::Result;

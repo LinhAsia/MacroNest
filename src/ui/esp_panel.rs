@@ -2,7 +2,7 @@ use eframe::egui::{self, Button, Color32, ComboBox, DragValue, Frame, Grid, Rich
 
 use crate::model::{
     EspAngleUnit, EspFovMode, EspMarkerKind, EspMarkerSource, EspOrientationSource,
-    EspPitchInput, EspPreset, MemoryValueType, RgbaColor,
+    EspPitchInput, EspPreset, EspRenderMode, MemoryValueType, RgbaColor,
 };
 
 use super::CrosshairApp;
@@ -1689,6 +1689,35 @@ impl CrosshairApp {
                                     }
                                     if smooth_enabled {
                                         ui.add(DragValue::new(&mut preset.motion_smoothing_ms).speed(1.0).range(1..=500).suffix(" ms"));
+                                    }
+                                });
+
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Render:");
+                                    ui.selectable_value(
+                                        &mut preset.render_mode,
+                                        EspRenderMode::ExternalOverlay,
+                                        "External Overlay",
+                                    )
+                                    .on_hover_text("Draw via MacroNest transparent DirectComposition overlay window.");
+                                    ui.selectable_value(
+                                        &mut preset.render_mode,
+                                        EspRenderMode::InGameHook,
+                                        "In-Game (Present Hook)",
+                                    )
+                                    .on_hover_text("Hook DirectX Present() inside the target game process for 0ms frame-locked ESP.");
+                                    if preset.render_mode == EspRenderMode::InGameHook {
+                                        if let Some(status) = crate::overlay::ingame_esp_status_for_preset(preset.id) {
+                                            let color = if status.contains("Hooked") {
+                                                Color32::from_rgb(120, 235, 160)
+                                            } else if status.contains("err") || status.contains("error") {
+                                                Color32::from_rgb(245, 130, 130)
+                                            } else {
+                                                Color32::from_rgb(240, 210, 120)
+                                            };
+                                            ui.label(RichText::new(status).small().color(color));
+                                        }
                                     }
                                 });
 

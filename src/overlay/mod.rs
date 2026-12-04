@@ -412,6 +412,12 @@ mod windows_overlay {
     static ESP_CALIBRATION_SAMPLES: Lazy<
         Mutex<HashMap<u32, Vec<crate::model::EspCalibrationSample>>>,
     > = Lazy::new(|| Mutex::new(HashMap::new()));
+    static ESP_INGAME_STATUS: Lazy<Mutex<HashMap<u32, String>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    pub(crate) fn ingame_esp_status_for_preset(preset_id: u32) -> Option<String> {
+        ESP_INGAME_STATUS.lock().get(&preset_id).cloned()
+    }
     #[derive(Clone, Copy)]
     struct EspTargetSnapshot {
         sampled_at: Instant,
@@ -26355,6 +26361,7 @@ mod windows_overlay {
             let mut read_frame = EspReadFrame::default();
             let mut presets = Vec::new();
             let mut loaded_preset_revision = u64::MAX;
+            let mut ingame_manager = crate::ingame_esp::InGameEspManager::new();
             let mut last_render_delivery = Instant::now();
             let mut send_latest = |shapes| {
                 match render_tx.try_send(shapes) {
@@ -26391,6 +26398,8 @@ mod windows_overlay {
                     }
                     if presets.is_empty() {
                         read_frame = EspReadFrame::default();
+                        ingame_manager.deactivate_unused(&[]);
+                        ESP_INGAME_STATUS.lock().clear();
                         ESP_TARGET_SNAPSHOTS.lock().clear();
                         ESP_DEBUG_BOX_HITS.lock().clear();
                         crate::audio::update_esp_spatial_audio(Vec::new());
@@ -26403,12 +26412,16 @@ mod windows_overlay {
 
                     let interval = presets
                         .iter()
-                        .map(|sample| sample.preset.update_interval_ms.clamp(10, 1000))
+                        .map(|sample| sample.preset.update_interval_ms.clamp(1, 1000))
                         .min()
-                        .unwrap_or(33);
+                        .unwrap_or(16);
                     let mut frames = Vec::with_capacity(presets.len());
                     let mut snapshots = HashMap::with_capacity(presets.len());
                     let mut audio_updates = Vec::new();
+                    let mut ingame_specs_by_pid: HashMap<u32, Vec<crate::ingame_esp::InGamePresetSpec>> = HashMap::new();
+                    let mut ingame_cmds_by_pid: HashMap<u32, Vec<crate::ingame_esp::InGameDrawCmd>> = HashMap::new();
+                    let mut ingame_hooked_pids: HashMap<u32, (bool, String)> = HashMap::new();
+                    let mut ingame_preset_pids: Vec<(u32, u32)> = Vec::new();
                     ESP_DEBUG_BOX_HITS.lock().clear();
                     read_frame.begin_sample();
                     let mut all_preset_targets: HashMap<u32, Vec<([f32; 3], usize, usize)>> =
@@ -26417,7 +26430,18 @@ mod windows_overlay {
                         .iter()
                         .map(|sample| resolve_esp_dynamic_preset(&sample.preset, &mut read_frame).into_owned())
                         .collect();
+                    let mut native_ingame_ids = HashSet::new();
                     for preset in &resolved_presets {
+                        if preset.render_mode == crate::model::EspRenderMode::InGameHook
+                            && !preset.target_window.trim().is_empty()
+                            && let Some(pid) = read_frame.pid_for(&preset.target_window)
+                            && let Some(spec) = compile_ingame_preset_spec(pid, preset)
+                        {
+                            native_ingame_ids.insert(preset.id);
+                            ingame_specs_by_pid.entry(pid).or_default().push(spec);
+                            ingame_preset_pids.push((preset.id, pid));
+                            continue;
+                        }
                         if let Ok((pid, camera, _, _, _)) =
                             read_esp_view_inputs(preset, &mut read_frame)
                         {
@@ -26461,7 +26485,11 @@ mod windows_overlay {
                             }
                         }
                     }
+                    let mut fallback_external: Vec<EspRenderPreset> = Vec::new();
                     for (sample, preset) in presets.iter().zip(resolved_presets.iter()) {
+                        if native_ingame_ids.contains(&preset.id) {
+                            continue;
+                        }
                         let mut targets =
                             all_preset_targets.get(&preset.id).cloned().unwrap_or_default();
                         if preset.entity_exclude_near_preset_enabled {
@@ -26525,12 +26553,64 @@ mod windows_overlay {
                         if let Some(snapshot) = snapshot {
                             snapshots.insert(preset.id, snapshot);
                         }
-                        frames.push(EspRenderPreset {
-                            id: preset.id,
-                            smoothing_ms: preset.motion_smoothing_ms,
-                            shapes,
-                        });
+                        if preset.render_mode == crate::model::EspRenderMode::InGameHook
+                            && !preset.target_window.trim().is_empty()
+                            && let Some(pid) = read_frame.pid_for(&preset.target_window)
+                        {
+                            let cmds = ingame_cmds_by_pid.entry(pid).or_default();
+                            for shape in &shapes {
+                                geometry_shape_to_ingame_cmds(shape, cmds);
+                            }
+                            ingame_preset_pids.push((preset.id, pid));
+                            fallback_external.push(EspRenderPreset {
+                                id: preset.id,
+                                smoothing_ms: preset.motion_smoothing_ms,
+                                shapes,
+                            });
+                        } else {
+                            frames.push(EspRenderPreset {
+                                id: preset.id,
+                                smoothing_ms: preset.motion_smoothing_ms,
+                                shapes,
+                            });
+                        }
                     }
+
+                    let mut active_pids: Vec<u32> = ingame_specs_by_pid
+                        .keys()
+                        .chain(ingame_cmds_by_pid.keys())
+                        .copied()
+                        .collect();
+                    active_pids.sort_unstable();
+                    active_pids.dedup();
+                    for &pid in &active_pids {
+                        let specs = ingame_specs_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                        let cmds = ingame_cmds_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
+                        let (hooked, status) = ingame_manager.update_pid(pid, specs, cmds);
+                        ingame_hooked_pids.insert(pid, (hooked, status));
+                    }
+                    ingame_manager.deactivate_unused(&active_pids);
+                    {
+                        let mut status_map = ESP_INGAME_STATUS.lock();
+                        status_map.clear();
+                        for (preset_id, pid) in &ingame_preset_pids {
+                            if let Some((_, status)) = ingame_hooked_pids.get(pid) {
+                                status_map.insert(*preset_id, status.clone());
+                            }
+                        }
+                    }
+                    // Fall back to external overlay only when a non-native preset isn't hooked yet.
+                    for fb in fallback_external {
+                        let is_hooked = ingame_preset_pids
+                            .iter()
+                            .find(|(id, _)| *id == fb.id)
+                            .and_then(|(_, pid)| ingame_hooked_pids.get(pid))
+                            .is_some_and(|(hooked, _)| *hooked);
+                        if !is_hooked {
+                            frames.push(fb);
+                        }
+                    }
+
                     *ESP_TARGET_SNAPSHOTS.lock() = snapshots;
                     had_shapes = frames.iter().any(|frame| !frame.shapes.is_empty());
                     crate::audio::update_esp_spatial_audio(audio_updates);
@@ -26540,6 +26620,8 @@ mod windows_overlay {
                     }
                     let frame_delay = if had_shapes {
                         interval
+                    } else if !active_pids.is_empty() {
+                        interval.clamp(16, 50)
                     } else {
                         interval.max(33)
                     };
@@ -27140,6 +27222,500 @@ mod windows_overlay {
                 bytes.first().map(|&b| b as f32)?
             }
         })
+    }
+
+    fn encode_ingame_value_type(value_type: crate::model::MemoryValueType) -> u8 {
+        match value_type {
+            crate::model::MemoryValueType::I8 => 0,
+            crate::model::MemoryValueType::I16 => 1,
+            crate::model::MemoryValueType::I32 => 2,
+            crate::model::MemoryValueType::F32 => 3,
+            crate::model::MemoryValueType::I64 => 4,
+            crate::model::MemoryValueType::F64 => 5,
+            _ => 3,
+        }
+    }
+
+    fn compile_ingame_value_source(
+        pid: u32,
+        expr: &str,
+        value_type: crate::model::MemoryValueType,
+    ) -> Option<crate::ingame_esp::InGameValueSource> {
+        let expanded = super::math_expr::interpolate_variables(expr.trim());
+        let clean = expanded.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let vt = encode_ingame_value_type(value_type);
+        if let Ok(val) = clean.parse::<f32>()
+            && val.is_finite()
+        {
+            return Some(crate::ingame_esp::InGameValueSource {
+                kind: 1,
+                value_type: vt,
+                static_val: val,
+                ..Default::default()
+            });
+        }
+        let is_address_like = clean.starts_with('@')
+            || clean.contains('{')
+            || clean.contains('[')
+            || clean.to_lowercase().contains(".dll")
+            || clean.to_lowercase().contains(".exe")
+            || clean.to_ascii_lowercase().starts_with("0x");
+        if !is_address_like
+            && clean.bytes().all(|b| {
+                matches!(
+                    b,
+                    b'0'..=b'9' | b'.' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' | b' ' | b'\t'
+                )
+            })
+        {
+            let val = super::math_expr::evaluate_math_expression_f64(clean);
+            if val.is_finite() {
+                return Some(crate::ingame_esp::InGameValueSource {
+                    kind: 1,
+                    value_type: vt,
+                    static_val: val as f32,
+                    ..Default::default()
+                });
+            }
+        }
+        if clean.contains('{') {
+            return None;
+        }
+
+        // Check registered AutoAssembler symbols first (e.g. `[cam_buf+0x0]`, `chest_buf+0x4`)
+        let inner = if clean.starts_with('[') && clean.ends_with(']') {
+            clean[1..clean.len() - 1].trim()
+        } else {
+            clean
+        };
+        let raw_symbol = inner.strip_prefix('@').unwrap_or(inner).trim();
+        let (base_sym, sym_offset) = if let Some((base, off_str)) = raw_symbol.split_once('+') {
+            let off = usize::from_str_radix(
+                off_str
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| off_str.trim().strip_prefix("0X"))
+                    .unwrap_or(off_str.trim()),
+                16,
+            )
+            .ok()?;
+            (base.trim(), off as i64)
+        } else if let Some((base, off_str)) = raw_symbol.split_once('-') {
+            let off = usize::from_str_radix(
+                off_str
+                    .trim()
+                    .strip_prefix("0x")
+                    .or_else(|| off_str.trim().strip_prefix("0X"))
+                    .unwrap_or(off_str.trim()),
+                16,
+            )
+            .ok()?;
+            (base.trim(), -(off as i64))
+        } else {
+            (raw_symbol, 0i64)
+        };
+        if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(base_sym) {
+            let final_addr = (sym_addr as i64 + sym_offset) as u64;
+            return Some(crate::ingame_esp::InGameValueSource {
+                kind: 2,
+                value_type: vt,
+                deref_first: 0,
+                offset_count: 0,
+                base_addr: final_addr,
+                ..Default::default()
+            });
+        }
+
+        // Bracketed module/pointer chain: `mod+off [off0, off1]`
+        if let Some(open) = clean.rfind('[')
+            && let Some(close_rel) = clean[open + 1..].find(']')
+        {
+            let close = open + 1 + close_rel;
+            let root = clean[..open].trim();
+            let (module, module_offset) = if let Some((module, mod_off_str)) = root.split_once('+') {
+                let offset = parse_memory_address(mod_off_str.trim()).or_else(|| {
+                    usize::from_str_radix(
+                        mod_off_str
+                            .trim()
+                            .strip_prefix("0x")
+                            .or_else(|| mod_off_str.trim().strip_prefix("0X"))
+                            .unwrap_or(mod_off_str.trim()),
+                        16,
+                    )
+                    .ok()
+                })?;
+                (module.trim(), offset)
+            } else if root.contains('!') {
+                (root, 0)
+            } else {
+                ("", parse_memory_address(root)?)
+            };
+            let mut offsets = parse_pointer_offsets(&clean[open + 1..close])?;
+            let trailing = clean[close + 1..].trim();
+            if !trailing.is_empty() {
+                let compact = trailing.replace([' ', '_'], "");
+                if !compact.starts_with(['+', '-']) {
+                    return None;
+                }
+                let last = offsets.last_mut()?;
+                *last = apply_offset_math_signed(*last, &compact)?;
+            }
+            if offsets.len() > crate::ingame_esp::MAX_CHAIN_OFFSETS {
+                return None;
+            }
+            let base_addr = if pid == 0 {
+                module_offset
+            } else {
+                resolve_memory_pointer_entry(pid, module, module_offset, &[])?
+            };
+            let mut arr = [0i64; crate::ingame_esp::MAX_CHAIN_OFFSETS];
+            for (i, &o) in offsets.iter().enumerate() {
+                arr[i] = o as i64;
+            }
+            return Some(crate::ingame_esp::InGameValueSource {
+                kind: 2,
+                value_type: vt,
+                deref_first: u8::from(!offsets.is_empty()),
+                offset_count: offsets.len() as u8,
+                base_addr: base_addr as u64,
+                offsets: arr,
+                static_val: 0.0,
+            });
+        }
+
+        // Direct resolved address (`mod+off`, `0x...`, `@alias`)
+        if pid != 0
+            && let Some((_, addr)) = resolve_memory_action_target(Some(pid), clean, false)
+        {
+            return Some(crate::ingame_esp::InGameValueSource {
+                kind: 2,
+                value_type: vt,
+                deref_first: 0,
+                offset_count: 0,
+                base_addr: addr as u64,
+                ..Default::default()
+            });
+        }
+        None
+    }
+
+    fn compile_ingame_opt_expr(
+        pid: u32,
+        expr: &str,
+        fallback: f32,
+        vtype: crate::model::MemoryValueType,
+    ) -> Option<crate::ingame_esp::InGameValueSource> {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Some(crate::ingame_esp::InGameValueSource {
+                kind: 1,
+                value_type: 3,
+                static_val: fallback,
+                ..Default::default()
+            });
+        }
+        compile_ingame_value_source(pid, trimmed, vtype)
+    }
+
+    fn compile_ingame_preset_spec(
+        pid: u32,
+        preset: &crate::model::EspPreset,
+    ) -> Option<crate::ingame_esp::InGamePresetSpec> {
+        if !matches!(
+            preset.marker_source,
+            crate::model::EspMarkerSource::Geometry
+                | crate::model::EspMarkerSource::Text
+                | crate::model::EspMarkerSource::None
+        ) || preset.permutation_debug_mode
+            || preset.entity_exclude_near_preset_enabled
+            || preset.entity_filter_motionless_enabled
+            || preset.entity_aabb_draw_box
+            || preset.entity_aabb_center
+            || preset.entity_auto_hit_order
+        {
+            return None;
+        }
+        let marker_kind = match preset.marker_source {
+            crate::model::EspMarkerSource::Text => 3,
+            crate::model::EspMarkerSource::None => 255,
+            crate::model::EspMarkerSource::Geometry => match preset.marker {
+                crate::model::EspMarkerKind::Dot => 0,
+                crate::model::EspMarkerKind::Box => 1,
+                crate::model::EspMarkerKind::None => 255,
+            },
+            _ => return None,
+        };
+        let vt = preset.value_type;
+        let cam_x = compile_ingame_value_source(pid, &preset.camera_x, vt)?;
+        let cam_y = compile_ingame_value_source(pid, &preset.camera_y, vt)?;
+        let cam_z = compile_ingame_value_source(pid, &preset.camera_z, vt)?;
+        let mut spec = crate::ingame_esp::InGamePresetSpec {
+            id: preset.id,
+            enabled: 1,
+            entity_list_enabled: u8::from(preset.entity_list_enabled),
+            stride_varying_idx: -1,
+            orientation_source: match preset.orientation_source {
+                crate::model::EspOrientationSource::Angles => 0,
+                crate::model::EspOrientationSource::DirectionPairPitch => 1,
+            },
+            yaw_unit: match preset.yaw_unit {
+                crate::model::EspAngleUnit::Degrees => 0,
+                crate::model::EspAngleUnit::Radians => 1,
+            },
+            pitch_unit: match preset.pitch_unit {
+                crate::model::EspAngleUnit::Degrees => 0,
+                crate::model::EspAngleUnit::Radians => 1,
+            },
+            pitch_input: match preset.pitch_input {
+                crate::model::EspPitchInput::Angle => 0,
+                crate::model::EspPitchInput::SineComponent => 1,
+                crate::model::EspPitchInput::TangentComponent => 2,
+            },
+            fov_mode: match preset.fov_mode {
+                crate::model::EspFovMode::HorizontalDeg => 0,
+                crate::model::EspFovMode::VerticalDeg => 1,
+                crate::model::EspFovMode::VerticalRad => 2,
+            },
+            swap_dir_pair: u8::from(preset.swap_direction_pair),
+            inv_dir_a: u8::from(preset.invert_direction_a),
+            inv_dir_b: u8::from(preset.invert_direction_b),
+            inv_cam_yaw: u8::from(preset.invert_camera_yaw),
+            inv_cam_pitch: u8::from(preset.invert_camera_pitch),
+            inv_vert: u8::from(preset.invert_vertical),
+            inv_yaw: u8::from(preset.invert_yaw),
+            inv_pitch: u8::from(preset.invert_pitch),
+            dist_filter_enabled: u8::from(preset.entity_distance_filter_enabled),
+            marker_kind,
+            filled: u8::from(preset.filled),
+            show_tracer: u8::from(preset.show_tracer),
+            tracer_from_top: u8::from(preset.tracer_from_top),
+            clamp_offscreen_tracer: u8::from(preset.clamp_offscreen_tracer),
+            show_distance: u8::from(preset.show_distance),
+            scale_with_distance: u8::from(preset.scale_with_distance),
+            color: [preset.color.r, preset.color.g, preset.color.b, preset.color.a],
+            entity_count: preset.entity_count.clamp(1, 512),
+            yaw_multiplier: preset.yaw_multiplier,
+            entity_stride: preset.entity_stride.max(1) as i64,
+            entity_x_off: preset.entity_x_offset,
+            entity_y_off: preset.entity_y_offset,
+            entity_z_off: preset.entity_z_offset,
+            dist_min: preset.entity_distance_min,
+            dist_max: preset.entity_distance_max,
+            distance_reference: preset.distance_reference,
+            distance_scale_strength_percent: preset.distance_scale_strength_percent,
+            marker_size_offset_percent: preset.marker_size_offset_percent,
+            marker_offset_x: preset.marker_offset_x,
+            marker_offset_y: preset.marker_offset_y,
+            dot_radius: preset.dot_radius,
+            box_width: preset.box_width,
+            box_height: preset.box_height,
+            thickness: preset.thickness,
+            text_font_size: preset.text_font_size,
+            text_offset_x: preset.text_offset_x,
+            text_offset_y: preset.text_offset_y,
+            cam_x,
+            cam_y,
+            cam_z,
+            fov_expr: compile_ingame_opt_expr(pid, &preset.horizontal_fov_expr, preset.horizontal_fov, vt)?,
+            yaw_off_expr: compile_ingame_opt_expr(pid, &preset.yaw_offset_degrees_expr, preset.yaw_offset_degrees, vt)?,
+            pitch_off_expr: compile_ingame_opt_expr(pid, &preset.pitch_offset_degrees_expr, preset.pitch_offset_degrees, vt)?,
+            pitch_mul_expr: compile_ingame_opt_expr(pid, &preset.pitch_multiplier_expr, preset.pitch_multiplier, vt)?,
+            dir_mul_expr: compile_ingame_opt_expr(pid, &preset.direction_multiplier_expr, preset.direction_multiplier, vt)?,
+            target_voff_expr: compile_ingame_opt_expr(pid, &preset.target_vertical_offset_expr, preset.target_vertical_offset, vt)?,
+            height_scale_expr: compile_ingame_opt_expr(pid, &preset.height_scale_expr, preset.height_scale, vt)?,
+            hproj_mul_expr: compile_ingame_opt_expr(pid, &preset.horizontal_projection_multiplier_expr, preset.horizontal_projection_multiplier, vt)?,
+            vproj_mul_expr: compile_ingame_opt_expr(pid, &preset.vertical_projection_multiplier_expr, preset.vertical_projection_multiplier, vt)?,
+            scr_x_expr: compile_ingame_opt_expr(pid, &preset.screen_offset_x_expr, preset.screen_offset_x, vt)?,
+            scr_y_expr: compile_ingame_opt_expr(pid, &preset.screen_offset_y_expr, preset.screen_offset_y, vt)?,
+            ..Default::default()
+        };
+
+        match preset.orientation_source {
+            crate::model::EspOrientationSource::Angles => {
+                spec.cam_yaw = compile_ingame_value_source(pid, &preset.camera_yaw, vt)?;
+                spec.cam_pitch = compile_ingame_value_source(pid, &preset.camera_pitch, vt)?;
+            }
+            crate::model::EspOrientationSource::DirectionPairPitch => {
+                spec.cam_dir_a = compile_ingame_value_source(pid, &preset.camera_direction_a, vt)?;
+                spec.cam_dir_b = compile_ingame_value_source(pid, &preset.camera_direction_b, vt)?;
+                spec.cam_pitch = compile_ingame_value_source(pid, &preset.camera_pitch, vt)?;
+            }
+        }
+
+        if !preset.entity_list_enabled {
+            spec.target_x = compile_ingame_value_source(pid, &preset.target_x, vt)?;
+            spec.target_y = compile_ingame_value_source(pid, &preset.target_y, vt)?;
+            spec.target_z = compile_ingame_value_source(pid, &preset.target_z, vt)?;
+        } else {
+            if preset.scan_mode() != crate::model::EspAutoScanMode::Stride
+                || preset.entity_root_step.is_some()
+                || !preset.entity_blacklisted_addresses.is_empty()
+            {
+                return None;
+            }
+            let root_expr = preset.entity_root.trim();
+            if let Some(open) = root_expr.rfind('[')
+                && let Some(close_rel) = root_expr[open + 1..].find(']')
+                && let Some((base_offsets, user_varying)) =
+                    parse_pointer_offsets_with_varying(&root_expr[open + 1..open + 1 + close_rel])
+                && !base_offsets.is_empty()
+            {
+                let mut root_chain = compile_ingame_value_source(pid, root_expr, vt)?;
+                let default_idx = (preset.entity_stride_level.saturating_sub(1) as usize)
+                    .min(base_offsets.len().saturating_sub(1));
+                let varying_idx = user_varying
+                    .unwrap_or(default_idx)
+                    .min(base_offsets.len().saturating_sub(1));
+                root_chain.value_type = encode_ingame_value_type(vt);
+                spec.entity_root = root_chain;
+                spec.stride_varying_idx = varying_idx as i8;
+            } else {
+                spec.entity_root = compile_ingame_value_source(pid, root_expr, vt)?;
+                spec.stride_varying_idx = -1;
+            }
+        }
+
+        let txt_bytes = preset.marker_text.as_bytes();
+        let copy_len = txt_bytes.len().min(47);
+        spec.marker_text[..copy_len].copy_from_slice(&txt_bytes[..copy_len]);
+        for (&ent_num, &c) in &preset.custom_entity_colors {
+            if let Some(slot_idx) = ent_num.checked_sub(1)
+                && (slot_idx as usize) < 16
+            {
+                spec.custom_colors[slot_idx as usize] = [c.r, c.g, c.b, c.a];
+                spec.custom_color_count = spec.custom_color_count.max(ent_num);
+            }
+        }
+        Some(spec)
+    }
+
+    fn geometry_shape_to_ingame_cmds(
+        shape: &GeometryRenderShape,
+        out: &mut Vec<crate::ingame_esp::InGameDrawCmd>,
+    ) {
+        if out.len() >= crate::ingame_esp::MAX_INGAME_SHAPES {
+            return;
+        }
+        match &shape.draw {
+            GeometryRenderDraw::Point { x, y, radius, fill } => {
+                out.push(crate::ingame_esp::InGameDrawCmd {
+                    kind: 2,
+                    filled: 1,
+                    thickness: 1,
+                    color: *fill,
+                    x1: *x as f32,
+                    y1: *y as f32,
+                    r: *radius as f32,
+                    ..Default::default()
+                });
+            }
+            GeometryRenderDraw::Line {
+                x1,
+                y1,
+                x2,
+                y2,
+                stroke,
+                thickness,
+            } => {
+                out.push(crate::ingame_esp::InGameDrawCmd {
+                    kind: 0,
+                    thickness: (*thickness).clamp(1, 255) as u8,
+                    color: *stroke,
+                    x1: *x1 as f32,
+                    y1: *y1 as f32,
+                    x2: *x2 as f32,
+                    y2: *y2 as f32,
+                    ..Default::default()
+                });
+            }
+            GeometryRenderDraw::Circle {
+                cx,
+                cy,
+                radius,
+                stroke,
+                fill,
+                thickness,
+            } => {
+                out.push(crate::ingame_esp::InGameDrawCmd {
+                    kind: 2,
+                    filled: u8::from(fill.is_some()),
+                    thickness: (*thickness).clamp(1, 255) as u8,
+                    color: fill.unwrap_or(*stroke),
+                    x1: *cx as f32,
+                    y1: *cy as f32,
+                    r: *radius as f32,
+                    ..Default::default()
+                });
+            }
+            GeometryRenderDraw::Polygon {
+                points,
+                stroke,
+                fill,
+                thickness,
+            } => {
+                let col = fill.unwrap_or(*stroke);
+                let t = (*thickness).clamp(1, 255) as u8;
+                if points.len() == 4
+                    && points[0].1 == points[1].1
+                    && points[1].0 == points[2].0
+                    && points[2].1 == points[3].1
+                    && points[3].0 == points[0].0
+                {
+                    let min_x = points[0].0.min(points[2].0) as f32;
+                    let min_y = points[0].1.min(points[2].1) as f32;
+                    let max_x = points[0].0.max(points[2].0) as f32;
+                    let max_y = points[0].1.max(points[2].1) as f32;
+                    out.push(crate::ingame_esp::InGameDrawCmd {
+                        kind: 1,
+                        filled: u8::from(fill.is_some()),
+                        thickness: t,
+                        color: col,
+                        x1: min_x,
+                        y1: min_y,
+                        x2: max_x,
+                        y2: max_y,
+                        ..Default::default()
+                    });
+                } else {
+                    for w in 0..points.len() {
+                        if out.len() >= crate::ingame_esp::MAX_INGAME_SHAPES {
+                            break;
+                        }
+                        let a = points[w];
+                        let b = points[(w + 1) % points.len()];
+                        out.push(crate::ingame_esp::InGameDrawCmd {
+                            kind: 0,
+                            thickness: t,
+                            color: col,
+                            x1: a.0 as f32,
+                            y1: a.1 as f32,
+                            x2: b.0 as f32,
+                            y2: b.1 as f32,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            GeometryRenderDraw::Label(lbl) => {
+                let mut text = [0u8; crate::ingame_esp::MAX_INGAME_TEXT];
+                let raw = lbl.text.as_bytes();
+                let n = raw.len().min(crate::ingame_esp::MAX_INGAME_TEXT - 1);
+                text[..n].copy_from_slice(&raw[..n]);
+                out.push(crate::ingame_esp::InGameDrawCmd {
+                    kind: 3,
+                    color: lbl.color,
+                    x1: lbl.x as f32,
+                    y1: lbl.y as f32,
+                    font_size: lbl.font_size as f32,
+                    text,
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
     }
 
     fn resolve_esp_dynamic_preset<'a>(
@@ -36573,6 +37149,34 @@ mod windows_overlay {
             assert!((resolved.yaw_offset_degrees - 45.0).abs() < 1e-5);
             assert!((resolved.pitch_multiplier - 3.0).abs() < 1e-5);
             assert!((resolved.screen_offset_x - 12.5).abs() < 1e-5);
+        }
+
+        #[test]
+        fn ingame_value_source_and_preset_compile_static_and_symbol_chains() {
+            let _lock = TEST_MUTEX.lock();
+            crate::auto_assembler::register_symbol("cam_buf_test", 1234, 0x7FF8_1000_0000);
+            crate::overlay::math_expr::set_variable_value("ig_test_fov", 55.0);
+
+            let sym = compile_ingame_value_source(
+                1234,
+                "[cam_buf_test+0x18]",
+                crate::model::MemoryValueType::F32,
+            )
+            .expect("symbol compiles");
+            assert_eq!(sym.kind, 2);
+            assert_eq!(sym.base_addr, 0x7FF8_1000_0018);
+            assert_eq!(sym.deref_first, 0);
+
+            let var_src = compile_ingame_value_source(
+                0,
+                "{ig_test_fov}",
+                crate::model::MemoryValueType::F32,
+            )
+            .expect("var compiles");
+            assert_eq!(var_src.kind, 1);
+            assert!((var_src.static_val - 55.0).abs() < 1e-5);
+
+            crate::auto_assembler::unregister_symbol("cam_buf_test");
         }
 
         #[test]
