@@ -645,10 +645,10 @@ mod tests {
     #[test]
     fn ingame_abi_matches_cpp_layout() {
         assert_eq!(size_of::<InGameValueSource>(), 80);
-        assert_eq!(size_of::<InGamePresetSpec>(), 2104);
+        assert_eq!(size_of::<InGamePresetSpec>(), 2160);
         assert_eq!(size_of::<InGameDrawCmd>(), 96);
-        assert_eq!(size_of::<InGameEspShared>(), 66048);
+        assert_eq!(size_of::<InGameEspShared>(), 66496);
         assert_eq!(offset_of!(InGameEspShared, presets), 64);
-        assert_eq!(offset_of!(InGameEspShared, shapes), 16896);
+        assert_eq!(offset_of!(InGameEspShared, shapes), 17344);
     }
 }
