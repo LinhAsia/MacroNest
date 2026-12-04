@@ -119,7 +119,7 @@ impl AppPaths {
         let game_capture_zip = bin_dir.join("game_capture.zip");
         let graphics_hook64_dll = game_capture_dir.join("graphics-hook64.dll");
         let nvenc_dll = bin_dir.join("nvenc_d3d11.dll");
-        let ingame_esp_dll = bin_dir.join("mn_ingame_esp64.dll");
+        let ingame_esp_dll = bin_dir.join(crate::ingame_esp::ingame_dll_filename());
         let windivert_dir = bin_dir.join("windivert");
         let windivert_dll = windivert_dir.join("WinDivert64.dll");
         let windivert_sys = windivert_dir.join("WinDivert64.sys");

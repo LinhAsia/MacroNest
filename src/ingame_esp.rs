@@ -215,6 +215,10 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub fn ingame_dll_filename() -> String {
+    format!("mn_ingame_esp64_v{INGAME_VERSION}.dll")
+}
+
 pub fn default_ingame_dll_path() -> Option<PathBuf> {
     if let Ok(paths) = crate::storage::AppPaths::discover() {
         if paths.ingame_esp_dll.exists() {
@@ -226,7 +230,12 @@ pub fn default_ingame_dll_path() -> Option<PathBuf> {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        let beside = exe.parent().unwrap_or(Path::new("")).join("mn_ingame_esp64.dll");
+        let exe_dir = exe.parent().unwrap_or(Path::new(""));
+        let versioned = exe_dir.join(ingame_dll_filename());
+        if versioned.exists() {
+            return Some(versioned);
+        }
+        let beside = exe_dir.join("mn_ingame_esp64.dll");
         if beside.exists() {
             return Some(beside);
         }
@@ -262,7 +271,11 @@ fn inject_dll_blocking(pid: u32, dll_path: &Path) -> Result<(), String> {
     if matches!(crate::memory_debugger::debugger::process_pointer_width(pid), Ok(4)) {
         return Err("32-bit target not supported for 64-bit hook".to_owned());
     }
-    if is_module_loaded(pid, "mn_ingame_esp64.dll") {
+    let dll_name = dll_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mn_ingame_esp64_v2.dll");
+    if is_module_loaded(pid, dll_name) {
         return Ok(());
     }
     let clean_path = dll_path
@@ -361,8 +374,28 @@ pub struct InGameEspSession {
 unsafe impl Send for InGameEspSession {}
 
 impl InGameEspSession {
+    fn signal_legacy_mapping_unload(name_str: &str) {
+        let legacy_name = to_wide_nul(name_str);
+        unsafe {
+            if let Ok(h_old) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(legacy_name.as_ptr())) {
+                let ptr = MapViewOfFile(h_old, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+                if !ptr.Value.is_null() {
+                    let hdr = ptr.Value as *mut u32;
+                    if std::ptr::read_volatile(hdr) == INGAME_MAGIC {
+                        // active (+8) = 0, unload (+12) = 1
+                        std::ptr::write_volatile(hdr.add(2), 0);
+                        std::ptr::write_volatile(hdr.add(3), 1);
+                    }
+                    let _ = UnmapViewOfFile(ptr);
+                }
+                let _ = CloseHandle(h_old);
+            }
+        }
+    }
+
     pub fn open_or_create(pid: u32) -> Result<Self, String> {
-        let name = to_wide_nul(&format!("Local\\MacroNest_InGameEsp_{pid}"));
+        Self::signal_legacy_mapping_unload(&format!("Local\\MacroNest_InGameEsp_{pid}"));
+        let name = to_wide_nul(&format!("Local\\MacroNest_InGameEsp_v{INGAME_VERSION}_{pid}"));
         unsafe {
             let mut sd = SECURITY_DESCRIPTOR::default();
             let _ = InitializeSecurityDescriptor(PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut c_void), 1);
@@ -385,8 +418,9 @@ impl InGameEspSession {
 
             let view_ptr = MapViewOfFile(h_map, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<InGameEspShared>());
             if view_ptr.Value.is_null() {
+                let err = std::io::Error::last_os_error();
                 let _ = CloseHandle(h_map);
-                return Err("MapViewOfFile failed".to_owned());
+                return Err(format!("MapViewOfFile failed: {err}"));
             }
             let view = view_ptr.Value as *mut InGameEspShared;
             if std::ptr::read_volatile(&(*view).magic) != INGAME_MAGIC {
@@ -526,6 +560,10 @@ impl InGameEspManager {
         Self {
             sessions: HashMap::new(),
         }
+    }
+
+    pub fn is_pid_hooked(&self, pid: u32) -> bool {
+        self.sessions.get(&pid).is_some_and(InGameEspSession::is_hooked)
     }
 
     pub fn update_pid(

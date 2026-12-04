@@ -382,7 +382,7 @@ static bool ProjectMatrixPoint(
     outNx = tx;
     outNy = ty;
     outDist = dist;
-    outInFront = clip[3] > 0.05f && clip[2] >= 0.0f;
+    outInFront = clip[3] > 0.05f;
     outOnScreen = outInFront && fabsf(tx) < 1.0f && fabsf(ty) < 1.0f;
     return true;
 }
@@ -1392,7 +1392,7 @@ static bool HookDx9(HWND dummyHwnd) {
 
 static DWORD WINAPI WorkerThread(LPVOID) {
     wchar_t mapName[96];
-    _snwprintf_s(mapName, 96, _TRUNCATE, L"Local\\MacroNest_InGameEsp_%lu", GetCurrentProcessId());
+    _snwprintf_s(mapName, 96, _TRUNCATE, L"Local\\MacroNest_InGameEsp_v%u_%lu", INGAME_VERSION, GetCurrentProcessId());
 
     for (int i = 0; i < 50 && !g_stopRequested.load(); ++i) {
         g_hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapName);

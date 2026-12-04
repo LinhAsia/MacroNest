@@ -26437,10 +26437,12 @@ mod windows_overlay {
                             && let Some(pid) = read_frame.pid_for(&preset.target_window)
                             && let Some(spec) = compile_ingame_preset_spec(pid, preset)
                         {
-                            native_ingame_ids.insert(preset.id);
                             ingame_specs_by_pid.entry(pid).or_default().push(spec);
                             ingame_preset_pids.push((preset.id, pid));
-                            continue;
+                            if ingame_manager.is_pid_hooked(pid) {
+                                native_ingame_ids.insert(preset.id);
+                                continue;
+                            }
                         }
                         if let Ok((pid, camera, _, _, _)) =
                             read_esp_view_inputs(preset, &mut read_frame)
@@ -26557,11 +26559,13 @@ mod windows_overlay {
                             && !preset.target_window.trim().is_empty()
                             && let Some(pid) = read_frame.pid_for(&preset.target_window)
                         {
-                            let cmds = ingame_cmds_by_pid.entry(pid).or_default();
-                            for shape in &shapes {
-                                geometry_shape_to_ingame_cmds(shape, cmds);
+                            if !ingame_specs_by_pid.contains_key(&pid) {
+                                let cmds = ingame_cmds_by_pid.entry(pid).or_default();
+                                for shape in &shapes {
+                                    geometry_shape_to_ingame_cmds(shape, cmds);
+                                }
+                                ingame_preset_pids.push((preset.id, pid));
                             }
-                            ingame_preset_pids.push((preset.id, pid));
                             fallback_external.push(EspRenderPreset {
                                 id: preset.id,
                                 smoothing_ms: preset.motion_smoothing_ms,

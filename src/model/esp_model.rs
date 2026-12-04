@@ -1995,7 +1995,7 @@ pub(crate) fn project_esp_matrix(
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
-    let in_front = clip[3] > 0.05 && clip[2] >= 0.0;
+    let in_front = clip[3] > 0.05;
     Some(EspProjection {
         normalized_x: x,
         normalized_y: y,
