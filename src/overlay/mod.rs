@@ -26836,6 +26836,7 @@ mod windows_overlay {
         resolved_addresses: HashMap<u32, HashMap<String, EspResolvedAddress>>,
         aabb_bounds: HashMap<(u32, usize), ([f32; 3], [f32; 3])>,
         entity_pointer_exprs: HashMap<(u32, usize), String>,
+        entity_labels: HashMap<(u32, usize), String>,
         view_proj_matrices: HashMap<u32, [f32; 16]>,
     }
 
@@ -26846,6 +26847,7 @@ mod windows_overlay {
             self.view_inputs.clear();
             self.aabb_bounds.clear();
             self.entity_pointer_exprs.clear();
+            self.entity_labels.clear();
             self.view_proj_matrices.clear();
             if self.failed_addresses.len() > 1024 {
                 self.failed_addresses
@@ -27639,6 +27641,17 @@ mod windows_overlay {
         let txt_bytes = preset.marker_text.as_bytes();
         let copy_len = txt_bytes.len().min(47);
         spec.marker_text[..copy_len].copy_from_slice(&txt_bytes[..copy_len]);
+        spec.entity_label_enabled = u8::from(preset.entity_label_enabled);
+        spec.entity_label_value_type = encode_ingame_value_type(preset.entity_label_value_type);
+        spec.entity_label_offset = preset.entity_label_offset;
+        let lbl_resolved = if preset.entity_label_format.contains('{') {
+            interpolate_variables(&preset.entity_label_format)
+        } else {
+            preset.entity_label_format.clone()
+        };
+        let lbl_bytes = lbl_resolved.as_bytes();
+        let lbl_len = lbl_bytes.len().min(47);
+        spec.entity_label_format[..lbl_len].copy_from_slice(&lbl_bytes[..lbl_len]);
         for (&ent_num, &c) in &preset.custom_entity_colors {
             if let Some(slot_idx) = ent_num.checked_sub(1)
                 && (slot_idx as usize) < 16
@@ -28131,6 +28144,29 @@ mod windows_overlay {
                         .entity_pointer_exprs
                         .insert((preset.id, entity_index), expr);
                 }
+                if preset.entity_label_enabled {
+                    let val = crate::model::entity_field_address(
+                        entity_address,
+                        0,
+                        1,
+                        preset.entity_label_offset,
+                    )
+                    .and_then(|addr| {
+                        frame
+                            .read_numeric_value(target_pid, addr, preset.entity_label_value_type)
+                            .ok()
+                    });
+                    let formatted = crate::model::format_entity_label(
+                        &preset.entity_label_format,
+                        val.map(|v| (v, preset.entity_label_value_type)),
+                        entity_index,
+                    );
+                    if !formatted.is_empty() {
+                        frame
+                            .entity_labels
+                            .insert((preset.id, entity_index), formatted);
+                    }
+                }
                 targets.push((target, entity_address, entity_index));
             }
         }
@@ -28292,12 +28328,14 @@ mod windows_overlay {
         for (target, entity_address, entity_index) in targets {
             let aabb_bounds = frame.aabb_bounds.get(&(preset.id, entity_index)).copied();
             let pointer_expr = frame.entity_pointer_exprs.get(&(preset.id, entity_index)).cloned();
+            let entity_label = frame.entity_labels.get(&(preset.id, entity_index)).cloned();
             let (mut target_shapes, snapshot) = esp_shapes_for_target(
                 preset,
                 marker_asset,
                 target,
                 aabb_bounds,
                 pointer_expr,
+                entity_label,
                 entity_address,
                 entity_index,
                 camera,
@@ -28603,6 +28641,7 @@ mod windows_overlay {
         target: [f32; 3],
         aabb_bounds: Option<([f32; 3], [f32; 3])>,
         pointer_expr: Option<String>,
+        entity_label: Option<String>,
         entity_address: usize,
         entity_index: usize,
         camera: [f32; 3],
@@ -28750,6 +28789,7 @@ mod windows_overlay {
             None
         };
         let mut shapes = Vec::new();
+        let mut label_anchor: (i32, i32) = (x, y - 12);
         let append_debug_info = |shapes: &mut Vec<GeometryRenderShape>, top_y: i32, bottom_y: i32| {
             if !preset.debug_mode {
                 return;
@@ -28867,6 +28907,7 @@ mod windows_overlay {
                         },
                     });
                     append_debug_info(&mut shapes, y - radius, y + radius);
+                    label_anchor = (x, y - radius - 10);
                 }
                 crate::model::EspMarkerKind::Box3D => {
                     let (segs, b3d) = if preset.orientation_source == crate::model::EspOrientationSource::ViewProjMatrix {
@@ -28915,8 +28956,9 @@ mod windows_overlay {
                             },
                         });
                     }
-                    if let Some((_, by1, _, by2)) = b3d {
+                    if let Some((bx1, by1, bx2, by2)) = b3d {
                         append_debug_info(&mut shapes, by1, by2);
+                        label_anchor = ((bx1 + bx2) / 2, by1 - 12);
                     }
                 }
                 crate::model::EspMarkerKind::Box => {
@@ -28962,6 +29004,7 @@ mod windows_overlay {
                         },
                     });
                     append_debug_info(&mut shapes, box_min_y, box_max_y);
+                    label_anchor = ((box_min_x + box_max_x) / 2, box_min_y - 10);
                 }
             },
             crate::model::EspMarkerSource::Text => {
@@ -29106,6 +29149,35 @@ mod windows_overlay {
                     thickness,
                 },
             });
+        }
+        if preset.entity_label_enabled && preset.marker_source == crate::model::EspMarkerSource::Geometry {
+            let label_raw = entity_label.unwrap_or_else(|| {
+                crate::model::format_entity_label(&preset.entity_label_format, None, entity_index)
+            });
+            let text = if label_raw.contains('{') {
+                interpolate_variables(&label_raw)
+            } else {
+                label_raw
+            };
+            if !text.is_empty() {
+                let lx = label_anchor.0 + preset.text_offset_x.round() as i32;
+                let ly = label_anchor.1 + preset.text_offset_y.round() as i32;
+                let font_size = preset.text_font_size.round().clamp(10.0, 128.0) as i32;
+                let mut text_color = color;
+                text_color[3] = ((text_color[3] as f32) * preset.text_opacity.clamp(0.0, 1.0))
+                    .round() as u8;
+                shapes.push(GeometryRenderShape {
+                    bounds: geometry_label_bounds(lx, ly, font_size, &text, 0.0),
+                    draw: GeometryRenderDraw::Label(GeometryRenderText {
+                        x: lx,
+                        y: ly,
+                        font_size,
+                        color: text_color,
+                        rotation_deg: 0.0,
+                        text,
+                    }),
+                });
+            }
         }
         if preset.show_distance {
             let (dist_x, dist_y) = crate::model::esp_distance_screen_position(
@@ -37184,6 +37256,7 @@ mod windows_overlay {
                 [10.0, 2.0, 2.0],
                 None,
                 Some("neox_engine.dll+87BAB10 [0, 28, 274]".to_string()),
+                None,
                 0x12345678,
                 0,
                 [0.0; 3],

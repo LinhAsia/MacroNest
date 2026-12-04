@@ -47,7 +47,7 @@ unsafe extern "system" {
 }
 
 pub const INGAME_MAGIC: u32 = 0x4749_4E4D;
-pub const INGAME_VERSION: u32 = 2;
+pub const INGAME_VERSION: u32 = 3;
 pub const MAX_INGAME_PRESETS: usize = 8;
 pub const MAX_INGAME_SHAPES: usize = 512;
 pub const MAX_INGAME_TEXT: usize = 64;
@@ -156,7 +156,11 @@ pub struct InGamePresetSpec {
     pub scr_y_expr: InGameValueSource,
 
     pub custom_color_count: u32,
-    pub _pad0: u32,
+    pub entity_label_enabled: u8,
+    pub entity_label_value_type: u8,
+    pub _pad0: [u8; 2],
+    pub entity_label_offset: i64,
+    pub entity_label_format: [u8; 48],
     pub custom_colors: [[u8; 4]; 16],
     pub marker_text: [u8; 48],
 }
@@ -274,7 +278,7 @@ fn inject_dll_blocking(pid: u32, dll_path: &Path) -> Result<(), String> {
     let dll_name = dll_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("mn_ingame_esp64_v2.dll");
+        .unwrap_or("mn_ingame_esp64_v3.dll");
     if is_module_loaded(pid, dll_name) {
         return Ok(());
     }

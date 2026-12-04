@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 static const uint32_t INGAME_MAGIC = 0x47494E4Du; // 'MNIG'
-static const uint32_t INGAME_VERSION = 2u;
+static const uint32_t INGAME_VERSION = 3u;
 static const uint32_t MAX_INGAME_PRESETS = 8u;
 static const uint32_t MAX_INGAME_SHAPES = 512u;
 static const uint32_t MAX_INGAME_TEXT = 64u;
@@ -110,7 +110,11 @@ struct InGamePresetSpec {
     InGameValueSource scr_y_expr;
 
     uint32_t custom_color_count;
-    uint32_t _pad0;
+    uint8_t entity_label_enabled;
+    uint8_t entity_label_value_type;
+    uint8_t _pad0[2];
+    int64_t entity_label_offset;
+    char entity_label_format[48];
     uint8_t custom_colors[16][4];
     char marker_text[48];
 };

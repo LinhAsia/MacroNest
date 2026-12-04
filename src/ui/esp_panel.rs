@@ -1548,6 +1548,8 @@ impl CrosshairApp {
                                             ui.add(DragValue::new(&mut preset.thickness).speed(1.0).range(1.0..=30.0));
                                             ui.checkbox(&mut preset.filled, "Fill");
                                         }
+                                        ui.checkbox(&mut preset.entity_label_enabled, "Label")
+                                            .on_hover_text("Draw a per-entity memory or variable label above each marker ({val}, {val:.1}, {idx}, {var}).");
                                     } else if preset.marker_source == EspMarkerSource::Text {
                                         ui.add_space(4.0);
                                         ui.label("Size:");
@@ -1591,6 +1593,44 @@ impl CrosshairApp {
                                         ui.checkbox(&mut preset.marker_billboard_3d, "Billboard 3D");
                                     }
                                 });
+
+                                if preset.marker_source == EspMarkerSource::Geometry && preset.entity_label_enabled {
+                                    ui.add_space(2.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Label:");
+                                        ui.add_sized(
+                                            [130.0, 21.0],
+                                            TextEdit::singleline(&mut preset.entity_label_format)
+                                                .hint_text("{val}% or {var}"),
+                                        );
+                                        if preset.entity_list_enabled {
+                                            ui.label("Off:");
+                                            ui.add(DragValue::new(&mut preset.entity_label_offset).speed(1.0).hexadecimal(1, false, false));
+                                            ui.label("Type:");
+                                            ComboBox::from_id_salt(("esp_label_vtype", preset.id))
+                                                .selected_text(format!("{:?}", preset.entity_label_value_type))
+                                                .width(64.0)
+                                                .show_ui(ui, |ui| {
+                                                    for vt in [
+                                                        crate::model::MemoryValueType::I32,
+                                                        crate::model::MemoryValueType::F32,
+                                                        crate::model::MemoryValueType::I64,
+                                                        crate::model::MemoryValueType::F64,
+                                                        crate::model::MemoryValueType::I16,
+                                                        crate::model::MemoryValueType::I8,
+                                                    ] {
+                                                        ui.selectable_value(&mut preset.entity_label_value_type, vt, format!("{vt:?}"));
+                                                    }
+                                                });
+                                        }
+                                        ui.label("Size:");
+                                        ui.add(DragValue::new(&mut preset.text_font_size).speed(1.0).range(8.0..=128.0));
+                                        ui.label("X:");
+                                        ui.add(DragValue::new(&mut preset.text_offset_x).speed(1.0));
+                                        ui.label("Y:");
+                                        ui.add(DragValue::new(&mut preset.text_offset_y).speed(1.0));
+                                    });
+                                }
 
                                 if preset.marker_source == EspMarkerSource::Image {
                                     ui.add_space(2.0);

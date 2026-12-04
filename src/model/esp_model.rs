@@ -108,6 +108,10 @@ fn default_world_box_height() -> f32 {
     1.2
 }
 
+fn default_entity_label_offset() -> i64 {
+    0x0C
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct EspPreset {
@@ -248,6 +252,14 @@ pub struct EspPreset {
     pub screen_offset_y_expr: String,
     pub marker_source: EspMarkerSource,
     pub marker: EspMarkerKind,
+    #[serde(default)]
+    pub entity_label_enabled: bool,
+    #[serde(default = "default_entity_label_offset")]
+    pub entity_label_offset: i64,
+    #[serde(default)]
+    pub entity_label_value_type: MemoryValueType,
+    #[serde(default)]
+    pub entity_label_format: String,
     /// Image file path. Kept under its original key for saved-preset compatibility.
     pub marker_asset_path: String,
     /// Inline SVG or an SVG file path. Separate from image paths so changing marker type is lossless.
@@ -402,6 +414,10 @@ impl EspPreset {
             screen_offset_y_expr: String::new(),
             marker_source: EspMarkerSource::Geometry,
             marker: EspMarkerKind::Dot,
+            entity_label_enabled: false,
+            entity_label_offset: 0x0C,
+            entity_label_value_type: MemoryValueType::I32,
+            entity_label_format: String::new(),
             marker_asset_path: String::new(),
             marker_svg_source: String::new(),
             marker_text: "Target".to_owned(),
@@ -1089,6 +1105,54 @@ impl Default for EspPreset {
     fn default() -> Self {
         Self::new(1)
     }
+}
+
+/// Formats a per-entity label string, substituting `{idx}`, `{val}`, and `{val:.0}`/`{val:.1}`/`{val:.2}`.
+pub fn format_entity_label(
+    template: &str,
+    value: Option<(f32, MemoryValueType)>,
+    entity_index: usize,
+) -> String {
+    let raw = template.trim();
+    let mut out = if raw.is_empty() {
+        "{val}".to_owned()
+    } else {
+        raw.to_owned()
+    };
+    if out.contains("{idx}") {
+        out = out.replace("{idx}", &(entity_index + 1).to_string());
+    }
+    if let Some((v, vt)) = value {
+        if out.contains("{val:.0}") {
+            out = out.replace("{val:.0}", &format!("{v:.0}"));
+        }
+        if out.contains("{val:.1}") {
+            out = out.replace("{val:.1}", &format!("{v:.1}"));
+        }
+        if out.contains("{val:.2}") {
+            out = out.replace("{val:.2}", &format!("{v:.2}"));
+        }
+        if out.contains("{val}") {
+            let is_int = matches!(
+                vt,
+                MemoryValueType::I8 | MemoryValueType::I16 | MemoryValueType::I32 | MemoryValueType::I64
+            );
+            let s = if is_int || (v - v.round()).abs() < 1e-4 {
+                format!("{:.0}", v.round())
+            } else {
+                let mut f = format!("{v:.2}");
+                while f.ends_with('0') {
+                    f.pop();
+                }
+                if f.ends_with('.') {
+                    f.pop();
+                }
+                f
+            };
+            out = out.replace("{val}", &s);
+        }
+    }
+    out
 }
 
 pub fn esp_marker_scale(preset: &EspPreset, distance: f32) -> f32 {
@@ -2212,6 +2276,30 @@ mod tests {
         let preset: EspPreset = serde_json::from_str("{}").expect("default json");
         assert_eq!(preset.entity_stride_level, 1);
         assert_eq!(EspPreset::default().entity_stride_level, 1);
+        assert!(!preset.entity_label_enabled);
+        assert_eq!(preset.entity_label_offset, 0x0C);
+        assert_eq!(preset.entity_label_value_type, MemoryValueType::I32);
+        assert!(preset.entity_label_format.is_empty());
+    }
+
+    #[test]
+    fn format_entity_label_handles_ints_floats_and_idx() {
+        assert_eq!(
+            format_entity_label("{val}%", Some((42.0, MemoryValueType::F32)), 0),
+            "42%"
+        );
+        assert_eq!(
+            format_entity_label("{val:.1}%", Some((42.34, MemoryValueType::F32)), 0),
+            "42.3%"
+        );
+        assert_eq!(
+            format_entity_label("#{idx}: {val}", Some((312.0, MemoryValueType::I32)), 2),
+            "#3: 312"
+        );
+        assert_eq!(
+            format_entity_label("", Some((12.5, MemoryValueType::F32)), 0),
+            "12.5"
+        );
     }
 
     #[test]

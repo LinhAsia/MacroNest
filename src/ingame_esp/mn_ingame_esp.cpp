@@ -522,6 +522,88 @@ static void BuildFontAtlasRGBA(std::vector<uint8_t>& outRgba) {
     }
 }
 
+static void FormatEntityNumber(float v, uint8_t valueType, const char* spec, char* out, size_t outCap) {
+    if (strcmp(spec, "{val:.0}") == 0) {
+        _snprintf_s(out, outCap, _TRUNCATE, "%.0f", v);
+    } else if (strcmp(spec, "{val:.1}") == 0) {
+        _snprintf_s(out, outCap, _TRUNCATE, "%.1f", v);
+    } else if (strcmp(spec, "{val:.2}") == 0) {
+        _snprintf_s(out, outCap, _TRUNCATE, "%.2f", v);
+    } else {
+        bool isInt = (valueType == 0 || valueType == 1 || valueType == 2 || valueType == 4);
+        if (isInt || fabsf(v - roundf(v)) < 1e-4f) {
+            _snprintf_s(out, outCap, _TRUNCATE, "%.0f", roundf(v));
+        } else {
+            _snprintf_s(out, outCap, _TRUNCATE, "%.2f", v);
+            size_t len = strlen(out);
+            while (len > 0 && out[len - 1] == '0') out[--len] = '\0';
+            if (len > 0 && out[len - 1] == '.') out[--len] = '\0';
+        }
+    }
+}
+
+static void FormatEntityLabel(
+    const InGamePresetSpec& p,
+    uint64_t entAddr,
+    uint32_t entityIdx,
+    char* out,
+    size_t outCap
+) {
+    out[0] = '\0';
+    char fmt[48];
+    memcpy(fmt, p.entity_label_format, sizeof(fmt));
+    fmt[sizeof(fmt) - 1] = '\0';
+    const char* src = fmt;
+    while (*src == ' ' || *src == '\t') ++src;
+    if (!src[0]) src = "{val}";
+
+    char valBuf[32] = "";
+    bool hasVal = false;
+    bool valLoaded = false;
+
+    size_t pos = 0;
+    for (size_t i = 0; src[i] != '\0' && pos + 1 < outCap; ) {
+        if (strncmp(&src[i], "{idx}", 5) == 0) {
+            int n = _snprintf_s(out + pos, outCap - pos, _TRUNCATE, "%u", entityIdx + 1);
+            if (n > 0) pos += (size_t)n;
+            i += 5;
+        } else if (strncmp(&src[i], "{val", 4) == 0 && (src[i + 4] == '}' || strncmp(&src[i + 4], ":.0}", 4) == 0 || strncmp(&src[i + 4], ":.1}", 4) == 0 || strncmp(&src[i + 4], ":.2}", 4) == 0)) {
+            char tag[12] = "{val}";
+            size_t skip = 5;
+            if (src[i + 4] != '}') {
+                memcpy(tag, &src[i], 8);
+                tag[8] = '\0';
+                skip = 8;
+            }
+            if (!valLoaded) {
+                valLoaded = true;
+                float fv = 0.0f;
+                if (IsValidUserPtr(entAddr)) {
+                    uint64_t vAddr = (uint64_t)((int64_t)entAddr + p.entity_label_offset);
+                    if (SafeReadValueAsFloat(vAddr, p.entity_label_value_type, &fv)) {
+                        hasVal = true;
+                        FormatEntityNumber(fv, p.entity_label_value_type, tag, valBuf, sizeof(valBuf));
+                    }
+                }
+            } else if (hasVal) {
+                float fv = 0.0f;
+                uint64_t vAddr = (uint64_t)((int64_t)entAddr + p.entity_label_offset);
+                if (SafeReadValueAsFloat(vAddr, p.entity_label_value_type, &fv)) {
+                    FormatEntityNumber(fv, p.entity_label_value_type, tag, valBuf, sizeof(valBuf));
+                }
+            }
+            if (hasVal) {
+                int n = _snprintf_s(out + pos, outCap - pos, _TRUNCATE, "%s", valBuf);
+                if (n > 0) pos += (size_t)n;
+            }
+            i += skip;
+        } else {
+            out[pos++] = src[i++];
+        }
+    }
+    if (pos < outCap) out[pos] = '\0';
+}
+
 // ============================================================
 // Populate g_verts from Local Snapshot (Native Presets + Shapes)
 // ============================================================
@@ -622,10 +704,10 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
         uint32_t eCount = p.entity_list_enabled ? (p.entity_count <= 512 ? p.entity_count : 512) : 1;
         for (uint32_t ei = 0; ei < eCount; ++ei) {
             float tgt[3] = {};
+            uint64_t entAddr = 0;
             if (!p.entity_list_enabled) {
                 if (!EvalValue(p.target_x, &tgt[0]) || !EvalValue(p.target_y, &tgt[1]) || !EvalValue(p.target_z, &tgt[2])) continue;
             } else {
-                uint64_t entAddr = 0;
                 if (!EvalChainAddress(p.entity_root, (int64_t)ei * p.entity_stride, p.stride_varying_idx, &entAddr)) continue;
                 uint64_t xAddr = (uint64_t)((int64_t)entAddr + p.entity_x_off);
                 uint64_t yAddr = (uint64_t)((int64_t)entAddr + p.entity_y_off);
@@ -656,7 +738,7 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
             uint32_t col = PackColor(rgba, bgra);
             float thick = p.thickness < 1.0f ? 1.0f : p.thickness;
 
-            auto emitBox3D = [&](bool drawFill, float& ioBottomY) -> bool {
+            auto emitBox3D = [&](bool drawFill, float& ioBottomY, float& ioMinSx, float& ioMinSy, float& ioMaxSx, float& ioMaxSy) -> bool {
                 float hx = (fabsf(p.world_box_width) > 0.05f ? fabsf(p.world_box_width) : 1.0f) * 0.5f;
                 float hd = (fabsf(p.world_box_depth) > 0.05f ? fabsf(p.world_box_depth) : 1.0f) * 0.5f;
                 float hh = (fabsf(p.world_box_height) > 0.05f ? fabsf(p.world_box_height) : 1.2f) * 0.5f;
@@ -725,6 +807,14 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                     projClipPt(ax, ay, aw, sx0, sy0);
                     projClipPt(bx, by, bw, sx1, sy1);
                     PushLine(sx0, sy0, sx1, sy1, thick, col, invW, invH, ndc);
+                    if (sx0 < ioMinSx) ioMinSx = sx0;
+                    if (sx1 < ioMinSx) ioMinSx = sx1;
+                    if (sx0 > ioMaxSx) ioMaxSx = sx0;
+                    if (sx1 > ioMaxSx) ioMaxSx = sx1;
+                    if (sy0 < ioMinSy) ioMinSy = sy0;
+                    if (sy1 < ioMinSy) ioMinSy = sy1;
+                    if (sy0 > ioMaxSy) ioMaxSy = sy0;
+                    if (sy1 > ioMaxSy) ioMaxSy = sy1;
                     if (sy0 > ioBottomY) ioBottomY = sy0;
                     if (sy1 > ioBottomY) ioBottomY = sy1;
                     anyEdge = true;
@@ -734,8 +824,8 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
 
             if (!onScreen) {
                 if (p.marker_kind == 4) {
-                    float dummyBottom = 0.0f;
-                    if (emitBox3D(false, dummyBottom) && !inFront) continue;
+                    float dummyBottom = 0.0f, dMinX = 1e9f, dMinY = 1e9f, dMaxX = -1e9f, dMaxY = -1e9f;
+                    if (emitBox3D(false, dummyBottom, dMinX, dMinY, dMaxX, dMaxY) && !inFront) continue;
                 }
                 if (p.show_tracer && p.clamp_offscreen_tracer) {
                     float dirX = inFront ? nx : -nx;
@@ -759,10 +849,13 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
             float mScale = ComputeMarkerScale(p, dist);
 
             float markerBottom = py;
+            float labelX = px;
+            float labelY = py - 12.0f;
             if (p.marker_kind == 0) { // Dot
                 float r = (p.dot_radius > 1.0f ? p.dot_radius : 4.0f) * mScale;
                 PushCircle(px, py, r, thick, true, col, invW, invH, ndc);
                 markerBottom = py + r;
+                labelY = py - r - 10.0f;
             } else if (p.marker_kind == 1) { // Box
                 float bw = (p.box_width > 2.0f ? p.box_width : 20.0f) * mScale;
                 float bh = (p.box_height > 2.0f ? p.box_height : 20.0f) * mScale;
@@ -772,17 +865,32 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                     PushRectOutline(px - bw * 0.5f, py - bh * 0.5f, bw, bh, thick, col, invW, invH, ndc);
                 }
                 markerBottom = py + bh * 0.5f;
+                labelY = py - bh * 0.5f - 10.0f;
             } else if (p.marker_kind == 2) { // Circle
                 float r = (p.dot_radius > 2.0f ? p.dot_radius : 12.0f) * mScale;
                 PushCircle(px, py, r, thick, p.filled != 0, col, invW, invH, ndc);
                 markerBottom = py + r;
+                labelY = py - r - 10.0f;
             } else if (p.marker_kind == 3) { // Text
                 char txt[64];
                 strncpy_s(txt, p.marker_text, 47);
                 PushText(px + p.text_offset_x, py + p.text_offset_y, p.text_font_size * mScale, txt, col, shadowCol, invW, invH, ndc);
                 markerBottom = py + 10.0f;
             } else if (p.marker_kind == 4) { // Box3D
-                emitBox3D(true, markerBottom);
+                float bMinX = 1e9f, bMinY = 1e9f, bMaxX = -1e9f, bMaxY = -1e9f;
+                if (emitBox3D(true, markerBottom, bMinX, bMinY, bMaxX, bMaxY) && bMaxX >= bMinX) {
+                    labelX = (bMinX + bMaxX) * 0.5f;
+                    labelY = bMinY - 12.0f;
+                }
+            }
+
+            if (p.entity_label_enabled && p.marker_kind != 3) {
+                char labelBuf[64];
+                FormatEntityLabel(p, entAddr, ei, labelBuf, sizeof(labelBuf));
+                if (labelBuf[0]) {
+                    float fsz = p.text_font_size > 4.0f ? p.text_font_size : 15.0f;
+                    PushText(labelX + p.text_offset_x, labelY + p.text_offset_y, fsz, labelBuf, col, shadowCol, invW, invH, ndc);
+                }
             }
 
             if (p.show_tracer) {

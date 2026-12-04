@@ -1116,6 +1116,10 @@ mod tests {
         esp_preset.box_height = 100.0;
         esp_preset.target_audio_enabled = true;
         esp_preset.target_audio_path = "C:/sounds/beep.wav".to_owned();
+        esp_preset.entity_label_enabled = true;
+        esp_preset.entity_label_offset = 0x18;
+        esp_preset.entity_label_value_type = crate::model::MemoryValueType::F32;
+        esp_preset.entity_label_format = "{val:.1}%".to_owned();
         esp_preset.custom_entity_colors.insert(
             1,
             crate::model::RgbaColor {
@@ -1159,6 +1163,10 @@ mod tests {
         assert_eq!(restored.box_height, 100.0);
         assert!(restored.target_audio_enabled);
         assert_eq!(restored.target_audio_path, "C:/sounds/beep.wav");
+        assert!(restored.entity_label_enabled);
+        assert_eq!(restored.entity_label_offset, 0x18);
+        assert_eq!(restored.entity_label_value_type, crate::model::MemoryValueType::F32);
+        assert_eq!(restored.entity_label_format, "{val:.1}%");
         assert_eq!(
             restored.custom_entity_colors.get(&1),
             Some(&crate::model::RgbaColor {
