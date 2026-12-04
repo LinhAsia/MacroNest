@@ -28145,22 +28145,49 @@ mod windows_overlay {
                         .insert((preset.id, entity_index), expr);
                 }
                 if preset.entity_label_enabled {
-                    let val = crate::model::entity_field_address(
-                        entity_address,
-                        0,
-                        1,
-                        preset.entity_label_offset,
-                    )
-                    .and_then(|addr| {
-                        frame
-                            .read_numeric_value(target_pid, addr, preset.entity_label_value_type)
-                            .ok()
-                    });
-                    let formatted = crate::model::format_entity_label(
-                        &preset.entity_label_format,
-                        val.map(|v| (v, preset.entity_label_value_type)),
-                        entity_index,
-                    );
+                    let formatted = if preset.entity_label_format.contains("{str}") {
+                        let s = crate::model::entity_field_address(
+                            entity_address,
+                            0,
+                            1,
+                            preset.entity_label_offset,
+                        )
+                        .and_then(|addr| crate::process_memory::read_memory_bytes(target_pid, addr, 31).ok())
+                        .map(|bytes| {
+                            let end = bytes
+                                .iter()
+                                .position(|&b| b < 32 || b > 126)
+                                .unwrap_or(bytes.len());
+                            String::from_utf8_lossy(&bytes[..end]).into_owned()
+                        })
+                        .unwrap_or_default();
+                        if s.is_empty() {
+                            String::new()
+                        } else {
+                            let mut base = preset.entity_label_format.trim().replace("{str}", &s);
+                            if base.contains("{idx}") {
+                                base = base.replace("{idx}", &(entity_index + 1).to_string());
+                            }
+                            base
+                        }
+                    } else {
+                        let val = crate::model::entity_field_address(
+                            entity_address,
+                            0,
+                            1,
+                            preset.entity_label_offset,
+                        )
+                        .and_then(|addr| {
+                            frame
+                                .read_numeric_value(target_pid, addr, preset.entity_label_value_type)
+                                .ok()
+                        });
+                        crate::model::format_entity_label(
+                            &preset.entity_label_format,
+                            val.map(|v| (v, preset.entity_label_value_type)),
+                            entity_index,
+                        )
+                    };
                     if !formatted.is_empty() {
                         frame
                             .entity_labels

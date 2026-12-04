@@ -373,6 +373,7 @@ pub struct InGameEspSession {
     last_inject_at: Option<Instant>,
     inject_in_flight: Arc<AtomicBool>,
     last_inject_err: Arc<Mutex<Option<String>>>,
+    last_sent_hash: Option<u64>,
 }
 
 unsafe impl Send for InGameEspSession {}
@@ -442,6 +443,7 @@ impl InGameEspSession {
                 last_inject_at: None,
                 inject_in_flight: Arc::new(AtomicBool::new(false)),
                 last_inject_err: Arc::new(Mutex::new(None)),
+                last_sent_hash: None,
             })
         }
     }
@@ -506,9 +508,44 @@ impl InGameEspSession {
         }
     }
 
+    fn frame_hash(active: bool, presets: &[InGamePresetSpec], shapes: &[InGameDrawCmd]) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        let p_cnt = presets.len().min(MAX_INGAME_PRESETS);
+        let s_cnt = shapes.len().min(MAX_INGAME_SHAPES);
+        mix(&mut h, &[u8::from(active), p_cnt as u8, (s_cnt & 0xff) as u8, (s_cnt >> 8) as u8]);
+        unsafe {
+            if p_cnt > 0 {
+                let p_bytes = std::slice::from_raw_parts(
+                    presets.as_ptr() as *const u8,
+                    p_cnt * size_of::<InGamePresetSpec>(),
+                );
+                mix(&mut h, p_bytes);
+            }
+            if s_cnt > 0 {
+                let s_bytes = std::slice::from_raw_parts(
+                    shapes.as_ptr() as *const u8,
+                    s_cnt * size_of::<InGameDrawCmd>(),
+                );
+                mix(&mut h, s_bytes);
+            }
+        }
+        h
+    }
+
     pub fn write_frame(&mut self, active: bool, presets: &[InGamePresetSpec], shapes: &[InGameDrawCmd]) {
+        let hash = Self::frame_hash(active, presets, shapes);
         unsafe {
             let s = &mut *self.view;
+            if self.last_sent_hash == Some(hash) && std::ptr::read_volatile(&s.seq) > 0 {
+                std::ptr::write_volatile(&mut s.heartbeat_ms, GetTickCount64());
+                return;
+            }
             let seq = (std::ptr::read_volatile(&s.seq).wrapping_add(1)) | 1;
             std::ptr::write_volatile(&mut s.seq, seq);
             std::sync::atomic::fence(Ordering::Release);
@@ -530,6 +567,7 @@ impl InGameEspSession {
 
             std::sync::atomic::fence(Ordering::Release);
             std::ptr::write_volatile(&mut s.seq, seq.wrapping_add(1));
+            self.last_sent_hash = Some(hash);
         }
     }
 

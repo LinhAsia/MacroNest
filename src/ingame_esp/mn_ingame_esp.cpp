@@ -567,6 +567,28 @@ static void FormatEntityLabel(
             int n = _snprintf_s(out + pos, outCap - pos, _TRUNCATE, "%u", entityIdx + 1);
             if (n > 0) pos += (size_t)n;
             i += 5;
+        } else if (strncmp(&src[i], "{str}", 5) == 0) {
+            char strBuf[32] = "";
+            if (IsValidUserPtr(entAddr)) {
+                uint64_t sAddr = (uint64_t)((int64_t)entAddr + p.entity_label_offset);
+                if (SafeReadBytes(sAddr, strBuf, sizeof(strBuf) - 1)) {
+                    strBuf[sizeof(strBuf) - 1] = '\0';
+                    size_t sl = 0;
+                    while (sl < sizeof(strBuf) - 1 && (unsigned char)strBuf[sl] >= 32 && (unsigned char)strBuf[sl] <= 126) {
+                        ++sl;
+                    }
+                    strBuf[sl] = '\0';
+                } else {
+                    strBuf[0] = '\0';
+                }
+            }
+            if (!strBuf[0]) {
+                out[0] = '\0';
+                return;
+            }
+            int n = _snprintf_s(out + pos, outCap - pos, _TRUNCATE, "%s", strBuf);
+            if (n > 0) pos += (size_t)n;
+            i += 5;
         } else if (strncmp(&src[i], "{val", 4) == 0 && (src[i + 4] == '}' || strncmp(&src[i + 4], ":.0}", 4) == 0 || strncmp(&src[i + 4], ":.1}", 4) == 0 || strncmp(&src[i + 4], ":.2}", 4) == 0)) {
             char tag[12] = "{val}";
             size_t skip = 5;
@@ -709,16 +731,24 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                 if (!EvalValue(p.target_x, &tgt[0]) || !EvalValue(p.target_y, &tgt[1]) || !EvalValue(p.target_z, &tgt[2])) continue;
             } else {
                 if (!EvalChainAddress(p.entity_root, (int64_t)ei * p.entity_stride, p.stride_varying_idx, &entAddr)) continue;
-                uint64_t xAddr = (uint64_t)((int64_t)entAddr + p.entity_x_off);
-                uint64_t yAddr = (uint64_t)((int64_t)entAddr + p.entity_y_off);
-                uint64_t zAddr = (uint64_t)((int64_t)entAddr + p.entity_z_off);
-                if (!SafeReadValueAsFloat(xAddr, p.entity_root.value_type, &tgt[0]) ||
-                    !SafeReadValueAsFloat(yAddr, p.entity_root.value_type, &tgt[1]) ||
-                    !SafeReadValueAsFloat(zAddr, p.entity_root.value_type, &tgt[2])) {
-                    continue;
+                if (p.entity_root.value_type == 3 && p.entity_y_off == p.entity_x_off + 4 && p.entity_z_off == p.entity_x_off + 8) {
+                    if (!SafeReadBytes((uint64_t)((int64_t)entAddr + p.entity_x_off), tgt, sizeof(tgt)) ||
+                        !isfinite(tgt[0]) || !isfinite(tgt[1]) || !isfinite(tgt[2])) {
+                        continue;
+                    }
+                } else {
+                    uint64_t xAddr = (uint64_t)((int64_t)entAddr + p.entity_x_off);
+                    uint64_t yAddr = (uint64_t)((int64_t)entAddr + p.entity_y_off);
+                    uint64_t zAddr = (uint64_t)((int64_t)entAddr + p.entity_z_off);
+                    if (!SafeReadValueAsFloat(xAddr, p.entity_root.value_type, &tgt[0]) ||
+                        !SafeReadValueAsFloat(yAddr, p.entity_root.value_type, &tgt[1]) ||
+                        !SafeReadValueAsFloat(zAddr, p.entity_root.value_type, &tgt[2])) {
+                        continue;
+                    }
                 }
                 if (tgt[0] == 0.0f && tgt[1] == 0.0f && tgt[2] == 0.0f) continue;
             }
+            if (tgt[0] < -90000.0f) continue;
 
             if (p.dist_filter_enabled && hasCam) {
                 float ddx = tgt[0] - cam[0], ddy = tgt[1] - cam[1], ddz = tgt[2] - cam[2];
@@ -934,6 +964,10 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
 // D3D11 Renderer
 // ============================================================
 struct Dx11State {
+    struct RtvEntry {
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11RenderTargetView* rtv = nullptr;
+    };
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     ID3D11VertexShader* vs = nullptr;
@@ -946,8 +980,43 @@ struct Dx11State {
     ID3D11BlendState* blend = nullptr;
     ID3D11DepthStencilState* depth = nullptr;
     ID3D11RasterizerState* rs = nullptr;
+    RtvEntry rtvCache[4] = {};
+    int rtvCacheCount = 0;
+
+    void ClearRtvCache() {
+        for (int i = 0; i < rtvCacheCount; ++i) {
+            if (rtvCache[i].rtv) { rtvCache[i].rtv->Release(); rtvCache[i].rtv = nullptr; }
+            rtvCache[i].tex = nullptr;
+        }
+        rtvCacheCount = 0;
+    }
+
+    ID3D11RenderTargetView* GetOrCreateRtv(IDXGISwapChain* sc) {
+        ID3D11Texture2D* backBuf = nullptr;
+        if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backBuf)) || !backBuf) return nullptr;
+        ID3D11RenderTargetView* found = nullptr;
+        for (int i = 0; i < rtvCacheCount; ++i) {
+            if (rtvCache[i].tex == backBuf) {
+                found = rtvCache[i].rtv;
+                break;
+            }
+        }
+        if (found) {
+            backBuf->Release();
+            return found;
+        }
+        ID3D11RenderTargetView* rtv = nullptr;
+        HRESULT hrRtv = dev->CreateRenderTargetView(backBuf, nullptr, &rtv);
+        backBuf->Release();
+        if (FAILED(hrRtv) || !rtv) return nullptr;
+        if (rtvCacheCount < 4) {
+            rtvCache[rtvCacheCount++] = {backBuf, rtv};
+        }
+        return rtv;
+    }
 
     void Release() {
+        ClearRtvCache();
         if (rs) { rs->Release(); rs = nullptr; }
         if (depth) { depth->Release(); depth = nullptr; }
         if (blend) { blend->Release(); blend = nullptr; }
@@ -1030,6 +1099,7 @@ struct Dx11State {
         rsd.DepthClipEnable = TRUE;
         if (FAILED(dev->CreateRasterizerState(&rsd, &rs))) { Release(); return false; }
 
+        if (g_verts.capacity() < 4096) g_verts.reserve(4096);
         return true;
     }
 
@@ -1052,32 +1122,34 @@ struct Dx11State {
         if (FAILED(sc->GetDesc(&scDesc))) return;
         if (scDesc.BufferDesc.Width < 200 || scDesc.BufferDesc.Height < 200) return;
 
-        ID3D11Device* scDev = nullptr;
-        if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&scDev)) || !scDev) return;
-        bool ready = EnsureInit(scDev);
-        scDev->Release();
-        if (!ready) return;
+        if (!dev) {
+            ID3D11Device* scDev = nullptr;
+            if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&scDev)) || !scDev) return;
+            bool ready = EnsureInit(scDev);
+            scDev->Release();
+            if (!ready) return;
+        }
 
         POINT pt = {0, 0};
-        if (scDesc.OutputWindow) ClientToScreen(scDesc.OutputWindow, &pt);
+        if (snap.shape_count > 0 && scDesc.OutputWindow) ClientToScreen(scDesc.OutputWindow, &pt);
 
         BuildFrameVertices(snap, (int)scDesc.BufferDesc.Width, (int)scDesc.BufferDesc.Height, pt.x, pt.y, false, true);
         if (g_verts.empty()) return;
 
-        ID3D11Texture2D* backBuf = nullptr;
-        if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backBuf)) || !backBuf) return;
-        ID3D11RenderTargetView* rtv = nullptr;
-        HRESULT hrRtv = dev->CreateRenderTargetView(backBuf, nullptr, &rtv);
-        backBuf->Release();
-        if (FAILED(hrRtv) || !rtv) return;
+        bool cachedHit = false;
+        ID3D11RenderTargetView* rtv = GetOrCreateRtv(sc);
+        if (!rtv) return;
+        for (int i = 0; i < rtvCacheCount; ++i) {
+            if (rtvCache[i].rtv == rtv) { cachedHit = true; break; }
+        }
 
-        // Save minimal game D3D11 state
-        ID3D11RenderTargetView* oldRTVs[8] = {};
+        // Save minimal game D3D11 state without 16x ClassInstance allocations
+        ID3D11RenderTargetView* oldRTV = nullptr;
         ID3D11DepthStencilView* oldDSV = nullptr;
-        ctx->OMGetRenderTargets(8, oldRTVs, &oldDSV);
+        ctx->OMGetRenderTargets(1, &oldRTV, &oldDSV);
 
-        UINT numVPs = 16;
-        D3D11_VIEWPORT oldVPs[16] = {};
+        UINT numVPs = 4;
+        D3D11_VIEWPORT oldVPs[4] = {};
         ctx->RSGetViewports(&numVPs, oldVPs);
 
         ID3D11InputLayout* oldIL = nullptr;
@@ -1089,14 +1161,10 @@ struct Dx11State {
         ctx->IAGetVertexBuffers(0, 1, &oldVB, &oldStride, &oldOffset);
 
         ID3D11VertexShader* oldVS = nullptr;
-        ID3D11ClassInstance* oldVsInst[8] = {};
-        UINT oldVsNum = 8;
-        ctx->VSGetShader(&oldVS, oldVsInst, &oldVsNum);
+        ctx->VSGetShader(&oldVS, nullptr, nullptr);
 
         ID3D11PixelShader* oldPS = nullptr;
-        ID3D11ClassInstance* oldPsInst[8] = {};
-        UINT oldPsNum = 8;
-        ctx->PSGetShader(&oldPS, oldPsInst, &oldPsNum);
+        ctx->PSGetShader(&oldPS, nullptr, nullptr);
 
         ID3D11ShaderResourceView* oldSRV = nullptr;
         ctx->PSGetShaderResources(0, 1, &oldSRV);
@@ -1142,8 +1210,8 @@ struct Dx11State {
         }
 
         // Restore state & release Get* COM refs
-        ctx->OMSetRenderTargets(8, oldRTVs, oldDSV);
-        for (auto*& r : oldRTVs) if (r) r->Release();
+        ctx->OMSetRenderTargets(1, &oldRTV, oldDSV);
+        if (oldRTV) oldRTV->Release();
         if (oldDSV) oldDSV->Release();
 
         if (numVPs > 0) ctx->RSSetViewports(numVPs, oldVPs);
@@ -1162,20 +1230,18 @@ struct Dx11State {
         ctx->IASetVertexBuffers(0, 1, &oldVB, &oldStride, &oldOffset);
         if (oldVB) oldVB->Release();
 
-        ctx->VSSetShader(oldVS, oldVsInst, oldVsNum);
+        ctx->VSSetShader(oldVS, nullptr, 0);
         if (oldVS) oldVS->Release();
-        for (UINT i = 0; i < oldVsNum; ++i) if (oldVsInst[i]) oldVsInst[i]->Release();
 
-        ctx->PSSetShader(oldPS, oldPsInst, oldPsNum);
+        ctx->PSSetShader(oldPS, nullptr, 0);
         if (oldPS) oldPS->Release();
-        for (UINT i = 0; i < oldPsNum; ++i) if (oldPsInst[i]) oldPsInst[i]->Release();
 
         ctx->PSSetShaderResources(0, 1, &oldSRV);
         if (oldSRV) oldSRV->Release();
         ctx->PSSetSamplers(0, 1, &oldSampler);
         if (oldSampler) oldSampler->Release();
 
-        rtv->Release();
+        if (!cachedHit) rtv->Release();
     }
 };
 
@@ -1291,11 +1357,21 @@ static Dx9State g_dx9;
 static bool ReadSharedSnapshot(InGameEspShared& out) {
     static InGameEspShared s_staging = {};
     static bool s_hasLastGood = false;
+    static uint32_t s_lastGoodSeq = 0;
     volatile InGameEspShared* s = g_shared;
     if (!s || s->magic != INGAME_MAGIC || s->version != INGAME_VERSION) return false;
     if (s->unload) {
         s_hasLastGood = false;
+        s_lastGoodSeq = 0;
         return false;
+    }
+
+    uint32_t curSeq = s->seq;
+    if (s_hasLastGood && (curSeq & 1u) == 0 && curSeq == s_lastGoodSeq) {
+        uint64_t now = GetTickCount64();
+        uint64_t hb = s->heartbeat_ms;
+        out.active = (hb != 0 && now > hb && (now - hb) > 5000) ? 0 : s_staging.active;
+        return true;
     }
 
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -1317,6 +1393,7 @@ static bool ReadSharedSnapshot(InGameEspShared& out) {
             memcpy(&out, &s_staging, offsetof(InGameEspShared, presets));
             if (pc > 0) memcpy(out.presets, s_staging.presets, pc * sizeof(InGamePresetSpec));
             if (sc > 0) memcpy(out.shapes, s_staging.shapes, sc * sizeof(InGameDrawCmd));
+            s_lastGoodSeq = seq1;
             s_hasLastGood = true;
             return true;
         }

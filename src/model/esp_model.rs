@@ -1122,6 +1122,9 @@ pub fn format_entity_label(
     if out.contains("{idx}") {
         out = out.replace("{idx}", &(entity_index + 1).to_string());
     }
+    if out.contains("{str}") {
+        return String::new();
+    }
     if let Some((v, vt)) = value {
         if out.contains("{val:.0}") {
             out = out.replace("{val:.0}", &format!("{v:.0}"));
