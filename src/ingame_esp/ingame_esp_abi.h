@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 static const uint32_t INGAME_MAGIC = 0x47494E4Du; // 'MNIG'
-static const uint32_t INGAME_VERSION = 1u;
+static const uint32_t INGAME_VERSION = 2u;
 static const uint32_t MAX_INGAME_PRESETS = 8u;
 static const uint32_t MAX_INGAME_SHAPES = 512u;
 static const uint32_t MAX_INGAME_TEXT = 64u;
@@ -31,7 +31,7 @@ struct InGamePresetSpec {
     uint8_t enabled;
     uint8_t entity_list_enabled;
     int8_t stride_varying_idx; // -1 = flat (root + i*stride), >=0 = offsets[idx] += i*stride
-    uint8_t orientation_source; // 0=Angles, 1=DirectionPairPitch
+    uint8_t orientation_source; // 0=Angles, 1=DirectionPairPitch, 2=ViewProjMatrix
 
     uint8_t yaw_unit;           // 0=Degrees, 1=Radians
     uint8_t pitch_unit;         // 0=Degrees, 1=Radians
@@ -92,6 +92,7 @@ struct InGamePresetSpec {
     InGameValueSource cam_pitch;
     InGameValueSource cam_dir_a;
     InGameValueSource cam_dir_b;
+    InGameValueSource view_proj_matrix;
     InGameValueSource target_x;
     InGameValueSource target_y;
     InGameValueSource target_z;

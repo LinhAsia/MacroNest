@@ -44,6 +44,7 @@ pub enum EspOrientationSource {
     Angles,
     #[serde(alias = "ForwardVector")]
     DirectionPairPitch,
+    ViewProjMatrix,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -186,6 +187,8 @@ pub struct EspPreset {
     pub camera_yaw: String,
     pub camera_pitch: String,
     pub orientation_source: EspOrientationSource,
+    #[serde(default)]
+    pub view_proj_matrix: String,
     #[serde(alias = "camera_forward_x")]
     pub camera_direction_a: String,
     #[serde(alias = "camera_forward_z")]
@@ -357,6 +360,7 @@ impl EspPreset {
             camera_yaw: String::new(),
             camera_pitch: String::new(),
             orientation_source: EspOrientationSource::Angles,
+            view_proj_matrix: String::new(),
             camera_direction_a: String::new(),
             camera_direction_b: String::new(),
             direction_multiplier: 1.0,
@@ -1937,41 +1941,16 @@ pub fn esp_distance_screen_position(
     }
 }
 
-pub fn project_3d_box_wireframe(
-    preset: &EspPreset,
-    center: [f32; 3],
-    camera: [f32; 3],
-    yaw: f32,
-    pitch: f32,
-    aspect: f32,
-    screen_left: i32,
-    screen_top: i32,
-    screen_width: i32,
-    screen_height: i32,
-) -> (Vec<((i32, i32), (i32, i32))>, Option<(i32, i32, i32, i32)>) {
-    const EDGES: [(usize, usize); 12] = [
-        (0, 1), (1, 3), (3, 2), (2, 0),
-        (4, 5), (5, 7), (7, 6), (6, 4),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ];
-    let hx = (preset.world_box_width.abs().max(0.05)) * 0.5;
-    let hd = (preset.world_box_depth.abs().max(0.05)) * 0.5;
-    let hh = (preset.world_box_height.abs().max(0.05)) * 0.5;
-    let mut view_pts = [(0.0f32, 0.0f32, 0.0f32); 8];
-    let mut tan_x = 1.0f32;
-    let mut tan_y = 1.0f32;
-    for (idx, vp) in view_pts.iter_mut().enumerate() {
-        let sx = if (idx & 1) != 0 { hx } else { -hx };
-        let sy = if (idx & 2) != 0 { hd } else { -hd };
-        let sz = if (idx & 4) != 0 { hh } else { -hh };
-        let corner = [center[0] + sx, center[1] + sy, center[2] + sz];
-        let Some((r, u, d, hfx, hfy, _)) = project_esp_view(preset, corner, camera, yaw, pitch, aspect) else {
-            return (Vec::new(), None);
-        };
-        *vp = (r, u, d);
-        tan_x = hfx.tan();
-        tan_y = hfy.tan();
-    }
+fn mul_row_major_mat4(pt: [f32; 3], m: &[f32; 16]) -> [f32; 4] {
+    [
+        pt[0] * m[0] + pt[1] * m[4] + pt[2] * m[8] + m[12],
+        pt[0] * m[1] + pt[1] * m[5] + pt[2] * m[9] + m[13],
+        pt[0] * m[2] + pt[1] * m[6] + pt[2] * m[10] + m[14],
+        pt[0] * m[3] + pt[1] * m[7] + pt[2] * m[11] + m[15],
+    ]
+}
+
+fn projection_multipliers(preset: &EspPreset) -> (f32, f32) {
     let hm = if preset.horizontal_projection_multiplier.is_finite() {
         preset.horizontal_projection_multiplier.max(0.0)
     } else {
@@ -1982,9 +1961,67 @@ pub fn project_3d_box_wireframe(
     } else {
         1.0
     };
-    let to_screen = |r: f32, u: f32, d: f32| -> (i32, i32) {
-        let nx = r / (d * tan_x) * hm;
-        let ny = u / (d * tan_y) * vm;
+    (hm, vm)
+}
+
+fn matrix_adjusted_target(preset: &EspPreset, target: [f32; 3]) -> [f32; 3] {
+    let v_sign = if preset.invert_vertical { -1.0 } else { 1.0 };
+    [
+        target[0],
+        target[1] + preset.target_vertical_offset * v_sign,
+        target[2],
+    ]
+}
+
+/// Projects a world position via a row-major 4x4 GPU ViewProj matrix (Y-up NeoX convention).
+pub(crate) fn project_esp_matrix(
+    preset: &EspPreset,
+    target: [f32; 3],
+    camera: [f32; 3],
+    view_proj: &[f32; 16],
+) -> Option<EspProjection> {
+    let adj = matrix_adjusted_target(preset, target);
+    let clip = mul_row_major_mat4(adj, view_proj);
+    let distance = ((adj[0] - camera[0]).powi(2)
+        + (adj[1] - camera[1]).powi(2)
+        + (adj[2] - camera[2]).powi(2))
+    .sqrt();
+    if clip[3] <= 0.05 || !distance.is_finite() {
+        return None;
+    }
+    let (hm, vm) = projection_multipliers(preset);
+    let x = (clip[0] / clip[3]) * hm;
+    let y = (clip[1] / clip[3]) * vm;
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let in_front = clip[3] > 0.05 && clip[2] >= 0.0;
+    Some(EspProjection {
+        normalized_x: x,
+        normalized_y: y,
+        distance,
+        in_front,
+        on_screen: in_front && x.abs() < 1.0 && y.abs() < 1.0,
+    })
+}
+
+fn wireframe_from_clip_pts(
+    preset: &EspPreset,
+    clip_pts: [(f32, f32, f32); 8],
+    screen_left: i32,
+    screen_top: i32,
+    screen_width: i32,
+    screen_height: i32,
+) -> (Vec<((i32, i32), (i32, i32))>, Option<(i32, i32, i32, i32)>) {
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 3), (3, 2), (2, 0),
+        (4, 5), (5, 7), (7, 6), (6, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let (hm, vm) = projection_multipliers(preset);
+    let to_screen = |cx: f32, cy: f32, cw: f32| -> (i32, i32) {
+        let nx = (cx / cw) * hm;
+        let ny = (cy / cw) * vm;
         let px = screen_left as f32 + (nx + 1.0) * 0.5 * screen_width as f32 + preset.screen_offset_x + preset.marker_offset_x;
         let py = screen_top as f32 + (1.0 - ny) * 0.5 * screen_height as f32 + preset.screen_offset_y + preset.marker_offset_y;
         (px.round().clamp(-16384.0, 16384.0) as i32, py.round().clamp(-16384.0, 16384.0) as i32)
@@ -1996,8 +2033,8 @@ pub fn project_3d_box_wireframe(
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
     for (a_i, b_i) in EDGES {
-        let mut a = view_pts[a_i];
-        let mut b = view_pts[b_i];
+        let mut a = clip_pts[a_i];
+        let mut b = clip_pts[b_i];
         if a.2 < near && b.2 < near {
             continue;
         }
@@ -2018,6 +2055,59 @@ pub fn project_3d_box_wireframe(
     }
     let bounds = (!segments.is_empty()).then_some((min_x, min_y, max_x.max(min_x + 2), max_y.max(min_y + 2)));
     (segments, bounds)
+}
+
+pub fn project_3d_box_wireframe_matrix(
+    preset: &EspPreset,
+    center: [f32; 3],
+    view_proj: &[f32; 16],
+    screen_left: i32,
+    screen_top: i32,
+    screen_width: i32,
+    screen_height: i32,
+) -> (Vec<((i32, i32), (i32, i32))>, Option<(i32, i32, i32, i32)>) {
+    let adj = matrix_adjusted_target(preset, center);
+    let hx = (preset.world_box_width.abs().max(0.05)) * 0.5;
+    let hh = (preset.world_box_height.abs().max(0.05)) * 0.5;
+    let hd = (preset.world_box_depth.abs().max(0.05)) * 0.5;
+    let mut clip_pts = [(0.0f32, 0.0f32, 0.0f32); 8];
+    for (idx, cp) in clip_pts.iter_mut().enumerate() {
+        let sx = if (idx & 1) != 0 { hx } else { -hx };
+        let sz = if (idx & 2) != 0 { hd } else { -hd };
+        let sy = if (idx & 4) != 0 { hh } else { -hh };
+        let c = mul_row_major_mat4([adj[0] + sx, adj[1] + sy, adj[2] + sz], view_proj);
+        *cp = (c[0], c[1], c[3]);
+    }
+    wireframe_from_clip_pts(preset, clip_pts, screen_left, screen_top, screen_width, screen_height)
+}
+
+pub fn project_3d_box_wireframe(
+    preset: &EspPreset,
+    center: [f32; 3],
+    camera: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+    screen_left: i32,
+    screen_top: i32,
+    screen_width: i32,
+    screen_height: i32,
+) -> (Vec<((i32, i32), (i32, i32))>, Option<(i32, i32, i32, i32)>) {
+    let hx = (preset.world_box_width.abs().max(0.05)) * 0.5;
+    let hd = (preset.world_box_depth.abs().max(0.05)) * 0.5;
+    let hh = (preset.world_box_height.abs().max(0.05)) * 0.5;
+    let mut clip_pts = [(0.0f32, 0.0f32, 0.0f32); 8];
+    for (idx, cp) in clip_pts.iter_mut().enumerate() {
+        let sx = if (idx & 1) != 0 { hx } else { -hx };
+        let sy = if (idx & 2) != 0 { hd } else { -hd };
+        let sz = if (idx & 4) != 0 { hh } else { -hh };
+        let corner = [center[0] + sx, center[1] + sy, center[2] + sz];
+        let Some((r, u, d, hfx, hfy, _)) = project_esp_view(preset, corner, camera, yaw, pitch, aspect) else {
+            return (Vec::new(), None);
+        };
+        *cp = (r / hfx.tan(), u / hfy.tan(), d);
+    }
+    wireframe_from_clip_pts(preset, clip_pts, screen_left, screen_top, screen_width, screen_height)
 }
 
 #[cfg(test)]
@@ -2785,6 +2875,39 @@ mod tests {
         let bf = b_far.unwrap();
         let bn = b_near.unwrap();
         assert!((bn.2 - bn.0) > (bf.2 - bf.0));
+    }
+
+    #[test]
+    fn view_proj_matrix_projects_point_and_box_with_near_clip() {
+        let mut preset = EspPreset::new(7);
+        preset.orientation_source = EspOrientationSource::ViewProjMatrix;
+        preset.view_proj_matrix = "neox_engine.dll+097CF168 [A58, 2B4]".into();
+        preset.target_vertical_offset = 0.5;
+        preset.world_box_width = 2.0;
+        preset.world_box_height = 1.0;
+        preset.world_box_depth = 2.0;
+
+        // Simple LH row-major matrix where Z is forward depth: clip = [x, y, z - 0.1, z]
+        let vp: [f32; 16] = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, -0.1, 0.0,
+        ];
+
+        // Target at (2, 0.5, 4) + vertical offset 0.5 => (2, 1.0, 4) => ndc = (0.5, 0.25)
+        let proj = super::project_esp_matrix(&preset, [2.0, 0.5, 4.0], [0.0; 3], &vp).unwrap();
+        assert!((proj.normalized_x - 0.5).abs() < 1e-5);
+        assert!((proj.normalized_y - 0.25).abs() < 1e-5);
+        assert!(proj.on_screen);
+
+        // Behind camera returns None
+        assert!(super::project_esp_matrix(&preset, [0.0, 0.0, -1.0], [0.0; 3], &vp).is_none());
+
+        // Half-clipped box straddling z=0 still yields valid segments without exploding
+        let (segs, bounds) = super::project_3d_box_wireframe_matrix(&preset, [0.0, 0.0, 0.2], &vp, 0, 0, 1920, 1080);
+        assert!(!segs.is_empty());
+        assert!(bounds.is_some());
     }
 }
 

@@ -26586,7 +26586,11 @@ mod windows_overlay {
                     for &pid in &active_pids {
                         let specs = ingame_specs_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
                         let cmds = ingame_cmds_by_pid.get(&pid).map(Vec::as_slice).unwrap_or(&[]);
-                        let (hooked, status) = ingame_manager.update_pid(pid, specs, cmds);
+                        let (hooked, mut status) = ingame_manager.update_pid(pid, specs, cmds);
+                        if hooked {
+                            let mode_tag = if !specs.is_empty() { "Native 0ms" } else { "Shapes" };
+                            status = format!("{status} · {mode_tag}");
+                        }
                         ingame_hooked_pids.insert(pid, (hooked, status));
                     }
                     ingame_manager.deactivate_unused(&active_pids);
@@ -26828,6 +26832,7 @@ mod windows_overlay {
         resolved_addresses: HashMap<u32, HashMap<String, EspResolvedAddress>>,
         aabb_bounds: HashMap<(u32, usize), ([f32; 3], [f32; 3])>,
         entity_pointer_exprs: HashMap<(u32, usize), String>,
+        view_proj_matrices: HashMap<u32, [f32; 16]>,
     }
 
     impl EspReadFrame {
@@ -26837,6 +26842,7 @@ mod windows_overlay {
             self.view_inputs.clear();
             self.aabb_bounds.clear();
             self.entity_pointer_exprs.clear();
+            self.view_proj_matrices.clear();
             if self.failed_addresses.len() > 1024 {
                 self.failed_addresses
                     .retain(|_, at| at.elapsed() < Duration::from_millis(1000));
@@ -27080,6 +27086,35 @@ mod windows_overlay {
                 "unreadable memory",
             ))
         }
+
+        fn read_view_proj_matrix(&mut self, pid: u32, expression: &str) -> Result<[f32; 16], String> {
+            let expr = expression.trim();
+            if expr.is_empty() {
+                return Err("ViewProj Matrix expression is empty".to_owned());
+            }
+            let (mut target_pid, mut address) = self
+                .resolve_address(pid, expr, false)
+                .ok_or_else(|| "ViewProj Matrix could not be resolved".to_owned())?;
+            let bytes = match crate::process_memory::read_memory_bytes(target_pid, address, 64) {
+                Ok(b) => b,
+                Err(_) => {
+                    (target_pid, address) = self
+                        .resolve_address(pid, expr, true)
+                        .ok_or_else(|| "ViewProj Matrix could not be resolved".to_owned())?;
+                    crate::process_memory::read_memory_bytes(target_pid, address, 64)
+                        .map_err(|err| format!("ViewProj Matrix: {err}"))?
+                }
+            };
+            let mut mat = [0.0f32; 16];
+            for (i, chunk) in bytes.chunks_exact(4).take(16).enumerate() {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return Err("ViewProj Matrix contains non-finite float".to_owned());
+                }
+                mat[i] = v;
+            }
+            Ok(mat)
+        }
     }
 
     pub(crate) fn evaluate_esp_expression_float(
@@ -27286,39 +27321,32 @@ mod windows_overlay {
         }
 
         // Check registered AutoAssembler symbols first (e.g. `[cam_buf+0x0]`, `chest_buf+0x4`)
+        let resolve_aa_sym = |expr: &str| -> Option<u64> {
+            let s = expr.strip_prefix('@').unwrap_or(expr).trim();
+            let parse_hex = |h: &str| {
+                let h = h.trim();
+                let h = h
+                    .strip_prefix("0x")
+                    .or_else(|| h.strip_prefix("0X"))
+                    .unwrap_or(h);
+                usize::from_str_radix(h, 16).ok()
+            };
+            let (base_sym, sym_offset) = if let Some((b, o)) = s.split_once('+') {
+                (b.trim(), parse_hex(o)? as i64)
+            } else if let Some((b, o)) = s.split_once('-') {
+                (b.trim(), -(parse_hex(o)? as i64))
+            } else {
+                (s, 0i64)
+            };
+            crate::auto_assembler::get_registered_symbol(base_sym)
+                .map(|(_, sym_addr)| (sym_addr as i64 + sym_offset) as u64)
+        };
         let inner = if clean.starts_with('[') && clean.ends_with(']') {
             clean[1..clean.len() - 1].trim()
         } else {
             clean
         };
-        let raw_symbol = inner.strip_prefix('@').unwrap_or(inner).trim();
-        let (base_sym, sym_offset) = if let Some((base, off_str)) = raw_symbol.split_once('+') {
-            let off = usize::from_str_radix(
-                off_str
-                    .trim()
-                    .strip_prefix("0x")
-                    .or_else(|| off_str.trim().strip_prefix("0X"))
-                    .unwrap_or(off_str.trim()),
-                16,
-            )
-            .ok()?;
-            (base.trim(), off as i64)
-        } else if let Some((base, off_str)) = raw_symbol.split_once('-') {
-            let off = usize::from_str_radix(
-                off_str
-                    .trim()
-                    .strip_prefix("0x")
-                    .or_else(|| off_str.trim().strip_prefix("0X"))
-                    .unwrap_or(off_str.trim()),
-                16,
-            )
-            .ok()?;
-            (base.trim(), -(off as i64))
-        } else {
-            (raw_symbol, 0i64)
-        };
-        if let Some((_, sym_addr)) = crate::auto_assembler::get_registered_symbol(base_sym) {
-            let final_addr = (sym_addr as i64 + sym_offset) as u64;
+        if let Some(final_addr) = resolve_aa_sym(inner) {
             return Some(crate::ingame_esp::InGameValueSource {
                 kind: 2,
                 value_type: vt,
@@ -27335,24 +27363,6 @@ mod windows_overlay {
         {
             let close = open + 1 + close_rel;
             let root = clean[..open].trim();
-            let (module, module_offset) = if let Some((module, mod_off_str)) = root.split_once('+') {
-                let offset = parse_memory_address(mod_off_str.trim()).or_else(|| {
-                    usize::from_str_radix(
-                        mod_off_str
-                            .trim()
-                            .strip_prefix("0x")
-                            .or_else(|| mod_off_str.trim().strip_prefix("0X"))
-                            .unwrap_or(mod_off_str.trim()),
-                        16,
-                    )
-                    .ok()
-                })?;
-                (module.trim(), offset)
-            } else if root.contains('!') {
-                (root, 0)
-            } else {
-                ("", parse_memory_address(root)?)
-            };
             let mut offsets = parse_pointer_offsets(&clean[open + 1..close])?;
             let trailing = clean[close + 1..].trim();
             if !trailing.is_empty() {
@@ -27366,10 +27376,32 @@ mod windows_overlay {
             if offsets.len() > crate::ingame_esp::MAX_CHAIN_OFFSETS {
                 return None;
             }
-            let base_addr = if pid == 0 {
-                module_offset
+            let base_addr = if let Some(sym_addr) = resolve_aa_sym(root) {
+                sym_addr as usize
             } else {
-                resolve_memory_pointer_entry(pid, module, module_offset, &[])?
+                let (module, module_offset) = if let Some((module, mod_off_str)) = root.split_once('+') {
+                    let offset = parse_memory_address(mod_off_str.trim()).or_else(|| {
+                        usize::from_str_radix(
+                            mod_off_str
+                                .trim()
+                                .strip_prefix("0x")
+                                .or_else(|| mod_off_str.trim().strip_prefix("0X"))
+                                .unwrap_or(mod_off_str.trim()),
+                            16,
+                        )
+                        .ok()
+                    })?;
+                    (module.trim(), offset)
+                } else if root.contains('!') {
+                    (root, 0)
+                } else {
+                    ("", parse_memory_address(root)?)
+                };
+                if pid == 0 {
+                    module_offset
+                } else {
+                    resolve_memory_pointer_entry(pid, module, module_offset, &[])?
+                }
             };
             let mut arr = [0i64; crate::ingame_esp::MAX_CHAIN_OFFSETS];
             for (i, &o) in offsets.iter().enumerate() {
@@ -27450,9 +27482,18 @@ mod windows_overlay {
             _ => return None,
         };
         let vt = preset.value_type;
-        let cam_x = compile_ingame_value_source(pid, &preset.camera_x, vt)?;
-        let cam_y = compile_ingame_value_source(pid, &preset.camera_y, vt)?;
-        let cam_z = compile_ingame_value_source(pid, &preset.camera_z, vt)?;
+        let compile_cam_axis = |expr: &str| -> Option<crate::ingame_esp::InGameValueSource> {
+            if expr.trim().is_empty()
+                && preset.orientation_source == crate::model::EspOrientationSource::ViewProjMatrix
+            {
+                Some(crate::ingame_esp::InGameValueSource::default())
+            } else {
+                compile_ingame_value_source(pid, expr, vt)
+            }
+        };
+        let cam_x = compile_cam_axis(&preset.camera_x)?;
+        let cam_y = compile_cam_axis(&preset.camera_y)?;
+        let cam_z = compile_cam_axis(&preset.camera_z)?;
         let mut spec = crate::ingame_esp::InGamePresetSpec {
             id: preset.id,
             enabled: 1,
@@ -27461,6 +27502,7 @@ mod windows_overlay {
             orientation_source: match preset.orientation_source {
                 crate::model::EspOrientationSource::Angles => 0,
                 crate::model::EspOrientationSource::DirectionPairPitch => 1,
+                crate::model::EspOrientationSource::ViewProjMatrix => 2,
             },
             yaw_unit: match preset.yaw_unit {
                 crate::model::EspAngleUnit::Degrees => 0,
@@ -27548,6 +27590,14 @@ mod windows_overlay {
                 spec.cam_dir_b = compile_ingame_value_source(pid, &preset.camera_direction_b, vt)?;
                 spec.cam_pitch = compile_ingame_value_source(pid, &preset.camera_pitch, vt)?;
             }
+            crate::model::EspOrientationSource::ViewProjMatrix => {
+                let mut mat_chain = compile_ingame_value_source(pid, &preset.view_proj_matrix, vt)?;
+                if mat_chain.kind != 2 {
+                    return None;
+                }
+                mat_chain.value_type = encode_ingame_value_type(crate::model::MemoryValueType::F32);
+                spec.view_proj_matrix = mat_chain;
+            }
         }
 
         if !preset.entity_list_enabled {
@@ -27556,7 +27606,6 @@ mod windows_overlay {
             spec.target_z = compile_ingame_value_source(pid, &preset.target_z, vt)?;
         } else {
             if preset.scan_mode() != crate::model::EspAutoScanMode::Stride
-                || preset.entity_root_step.is_some()
                 || !preset.entity_blacklisted_addresses.is_empty()
             {
                 return None;
@@ -27792,18 +27841,27 @@ mod windows_overlay {
         let Some(pid) = frame.pid_for(&preset.target_window) else {
             return Err("the target window is not running".to_owned());
         };
+        let mut read_opt_cam = |label: &str, expr: &str| -> Result<f32, String> {
+            if expr.trim().is_empty()
+                && preset.orientation_source == crate::model::EspOrientationSource::ViewProjMatrix
+            {
+                Ok(0.0)
+            } else {
+                frame
+                    .read_value(pid, expr, preset.value_type)
+                    .map_err(|error| format!("{label}: {error}"))
+            }
+        };
+        let camera = [
+            read_opt_cam("Camera X", &preset.camera_x)?,
+            read_opt_cam("Camera Y", &preset.camera_y)?,
+            read_opt_cam("Camera Z", &preset.camera_z)?,
+        ];
         let mut read = |label: &str, expression: &str| -> Result<f32, String> {
-            // ponytail: resolve pointer chains at 20 Hz while values remain fresh every sample.
-            // If a game replaces the chain, a failed final read forces an immediate re-resolve.
             frame
                 .read_value(pid, expression, preset.value_type)
                 .map_err(|error| format!("{label}: {error}"))
         };
-        let camera = [
-            read("Camera X", &preset.camera_x)?,
-            read("Camera Y", &preset.camera_y)?,
-            read("Camera Z", &preset.camera_z)?,
-        ];
         let (yaw, pitch, raw_direction) = match preset.orientation_source {
             crate::model::EspOrientationSource::Angles => (
                 read("Camera yaw", &preset.camera_yaw)?,
@@ -27819,6 +27877,11 @@ mod windows_overlay {
                 let (yaw, pitch) = crate::model::esp_orientation_from_direction_pair(preset, direction, pitch)
                     .ok_or_else(|| "Camera direction pair is zero or invalid".to_owned())?;
                 (yaw, pitch, Some(direction))
+            }
+            crate::model::EspOrientationSource::ViewProjMatrix => {
+                let mat = frame.read_view_proj_matrix(pid, &preset.view_proj_matrix)?;
+                frame.view_proj_matrices.insert(preset.id, mat);
+                (0.0, 0.0, None)
             }
         };
         let result = (pid, camera, yaw, pitch, raw_direction);
@@ -28221,6 +28284,7 @@ mod windows_overlay {
         }
         let mut shapes = Vec::new();
         let mut best_snapshot = None;
+        let view_proj = frame.view_proj_matrices.get(&preset.id).copied();
         for (target, entity_address, entity_index) in targets {
             let aabb_bounds = frame.aabb_bounds.get(&(preset.id, entity_index)).copied();
             let pointer_expr = frame.entity_pointer_exprs.get(&(preset.id, entity_index)).cloned();
@@ -28235,6 +28299,7 @@ mod windows_overlay {
                 camera,
                 yaw,
                 pitch,
+                view_proj.as_ref(),
                 left,
                 top,
                 width,
@@ -28347,6 +28412,7 @@ mod windows_overlay {
                         Some((raw_yaw, pitch))
                     }
                 }
+                crate::model::EspOrientationSource::ViewProjMatrix => None,
             };
 
             let Some((p_yaw, p_pitch)) = perm_orientation else {
@@ -28538,19 +28604,25 @@ mod windows_overlay {
         camera: [f32; 3],
         yaw: f32,
         pitch: f32,
+        view_proj: Option<&[f32; 16]>,
         left: i32,
         top: i32,
         width: i32,
         height: i32,
     ) -> (Vec<GeometryRenderShape>, Option<EspTargetSnapshot>) {
-        let Some(projection) = crate::model::project_esp(
-            preset,
-            target,
-            camera,
-            yaw,
-            pitch,
-            width as f32 / height as f32,
-        ) else {
+        let projection_opt = if preset.orientation_source == crate::model::EspOrientationSource::ViewProjMatrix {
+            view_proj.and_then(|vp| crate::model::project_esp_matrix(preset, target, camera, vp))
+        } else {
+            crate::model::project_esp(
+                preset,
+                target,
+                camera,
+                yaw,
+                pitch,
+                width as f32 / height as f32,
+            )
+        };
+        let Some(projection) = projection_opt else {
             return (Vec::new(), None);
         };
         let normalized_x = projection.normalized_x;
@@ -28793,18 +28865,34 @@ mod windows_overlay {
                     append_debug_info(&mut shapes, y - radius, y + radius);
                 }
                 crate::model::EspMarkerKind::Box3D => {
-                    let (segs, b3d) = crate::model::project_3d_box_wireframe(
-                        preset,
-                        target,
-                        camera,
-                        yaw,
-                        pitch,
-                        width as f32 / height as f32,
-                        left,
-                        top,
-                        width,
-                        height,
-                    );
+                    let (segs, b3d) = if preset.orientation_source == crate::model::EspOrientationSource::ViewProjMatrix {
+                        view_proj
+                            .map(|vp| {
+                                crate::model::project_3d_box_wireframe_matrix(
+                                    preset,
+                                    target,
+                                    vp,
+                                    left,
+                                    top,
+                                    width,
+                                    height,
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        crate::model::project_3d_box_wireframe(
+                            preset,
+                            target,
+                            camera,
+                            yaw,
+                            pitch,
+                            width as f32 / height as f32,
+                            left,
+                            top,
+                            width,
+                            height,
+                        )
+                    };
                     for ((x1, y1), (x2, y2)) in segs {
                         shapes.push(GeometryRenderShape {
                             bounds: (
@@ -37097,6 +37185,7 @@ mod windows_overlay {
                 [0.0; 3],
                 0.0,
                 0.0,
+                None,
                 0,
                 0,
                 800,
@@ -37216,6 +37305,48 @@ mod windows_overlay {
             assert_eq!(var_src.kind, 1);
             assert!((var_src.static_val - 55.0).abs() < 1e-5);
 
+            // Verify entity_root_step (UI stepping helper) does NOT force CPU fallback
+            let mut preset = crate::model::EspPreset::new(999);
+            preset.render_mode = crate::model::EspRenderMode::InGameHook;
+            preset.entity_list_enabled = true;
+            preset.entity_root = "chest_buf_test+0x4".to_owned();
+            preset.entity_root_step = Some(12);
+            preset.camera_x = "[cam_buf_test+0x0]".to_owned();
+            preset.camera_y = "[cam_buf_test+0x4]".to_owned();
+            preset.camera_z = "[cam_buf_test+0x8]".to_owned();
+            preset.camera_yaw = "[cam_buf_test+0xC]".to_owned();
+            preset.camera_pitch = "[cam_buf_test+0x10]".to_owned();
+            crate::auto_assembler::register_symbol("chest_buf_test", 1234, 0x7FF8_2000_0000);
+            let spec = compile_ingame_preset_spec(1234, &preset).expect("native spec should ignore entity_root_step");
+            assert_eq!(spec.entity_root.base_addr, 0x7FF8_2000_0004);
+
+            // Verify ViewProjMatrix compiles cleanly even without camera x/y/z or yaw/pitch
+            let mut vp_preset = crate::model::EspPreset::new(1000);
+            vp_preset.render_mode = crate::model::EspRenderMode::InGameHook;
+            vp_preset.orientation_source = crate::model::EspOrientationSource::ViewProjMatrix;
+            vp_preset.view_proj_matrix = "cam_buf_test+0x40 [A58, 2B4]".to_owned();
+            vp_preset.entity_list_enabled = true;
+            vp_preset.entity_root = "chest_buf_test+0x4".to_owned();
+            let vp_spec = compile_ingame_preset_spec(1234, &vp_preset).expect("view_proj_matrix compiles");
+            assert_eq!(vp_spec.orientation_source, 2);
+            assert_eq!(vp_spec.view_proj_matrix.kind, 2);
+            assert_eq!(vp_spec.view_proj_matrix.offset_count, 2);
+            assert_eq!(vp_spec.view_proj_matrix.offsets[0], 0xA58);
+            assert_eq!(vp_spec.view_proj_matrix.offsets[1], 0x2B4);
+
+            // Also verify bracketed module+hex [off0, off1] compiles cleanly without premature symbol bailout
+            let mod_chain = compile_ingame_value_source(
+                0,
+                "neox_engine.dll+097CF168 [A58, 2B4]",
+                crate::model::MemoryValueType::F32,
+            )
+            .expect("module+offset [A58, 2B4] chain compiles");
+            assert_eq!(mod_chain.base_addr, 0x097C_F168);
+            assert_eq!(mod_chain.deref_first, 1);
+            assert_eq!(mod_chain.offsets[0], 0xA58);
+            assert_eq!(mod_chain.offsets[1], 0x2B4);
+
+            crate::auto_assembler::unregister_symbol("chest_buf_test");
             crate::auto_assembler::unregister_symbol("cam_buf_test");
         }
 

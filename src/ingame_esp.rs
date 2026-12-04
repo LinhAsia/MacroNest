@@ -47,7 +47,7 @@ unsafe extern "system" {
 }
 
 pub const INGAME_MAGIC: u32 = 0x4749_4E4D;
-pub const INGAME_VERSION: u32 = 1;
+pub const INGAME_VERSION: u32 = 2;
 pub const MAX_INGAME_PRESETS: usize = 8;
 pub const MAX_INGAME_SHAPES: usize = 512;
 pub const MAX_INGAME_TEXT: usize = 64;
@@ -138,6 +138,7 @@ pub struct InGamePresetSpec {
     pub cam_pitch: InGameValueSource,
     pub cam_dir_a: InGameValueSource,
     pub cam_dir_b: InGameValueSource,
+    pub view_proj_matrix: InGameValueSource,
     pub target_x: InGameValueSource,
     pub target_y: InGameValueSource,
     pub target_z: InGameValueSource,
@@ -564,10 +565,10 @@ mod tests {
     #[test]
     fn ingame_abi_matches_cpp_layout() {
         assert_eq!(size_of::<InGameValueSource>(), 80);
-        assert_eq!(size_of::<InGamePresetSpec>(), 2024);
+        assert_eq!(size_of::<InGamePresetSpec>(), 2104);
         assert_eq!(size_of::<InGameDrawCmd>(), 96);
-        assert_eq!(size_of::<InGameEspShared>(), 65408);
+        assert_eq!(size_of::<InGameEspShared>(), 66048);
         assert_eq!(offset_of!(InGameEspShared, presets), 64);
-        assert_eq!(offset_of!(InGameEspShared, shapes), 16256);
+        assert_eq!(offset_of!(InGameEspShared, shapes), 16896);
     }
 }

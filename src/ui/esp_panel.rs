@@ -1887,11 +1887,13 @@ impl CrosshairApp {
                                         .selected_text(match preset.orientation_source {
                                             EspOrientationSource::Angles => "Yaw + pitch angles",
                                             EspOrientationSource::DirectionPairPitch => "Horizontal direction pair + pitch",
+                                            EspOrientationSource::ViewProjMatrix => "4x4 ViewProj Matrix (GPU)",
                                         })
                                         .width(combo_w)
                                         .show_ui(ui, |ui| {
                                             ui.selectable_value(&mut preset.orientation_source, EspOrientationSource::Angles, "Yaw + pitch angles");
                                             ui.selectable_value(&mut preset.orientation_source, EspOrientationSource::DirectionPairPitch, "Horizontal direction pair + pitch");
+                                            ui.selectable_value(&mut preset.orientation_source, EspOrientationSource::ViewProjMatrix, "4x4 ViewProj Matrix (GPU)");
                                         });
                                 });
                                 ui.add_space(2.0);
@@ -1916,6 +1918,9 @@ impl CrosshairApp {
                                                 ] {
                                                     memory_expression_row(ui, label, value);
                                                 }
+                                            }
+                                            EspOrientationSource::ViewProjMatrix => {
+                                                memory_expression_row(ui, "ViewProj Matrix", &mut preset.view_proj_matrix);
                                             }
                                         }
                                     });
@@ -1970,15 +1975,21 @@ impl CrosshairApp {
                                 });
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if preset.orientation_source == EspOrientationSource::Angles {
-                                        angle_unit(ui, "Yaw", preset.id, &mut preset.yaw_unit);
-                                        angle_unit(ui, "Pitch", preset.id, &mut preset.pitch_unit);
-                                    } else {
-                                        ui.label(RichText::new("Yaw = atan2(Dir B, Dir A)").weak());
-                                        angle_unit(ui, "Pitch", preset.id, &mut preset.pitch_unit);
-                                        ui.checkbox(&mut preset.swap_direction_pair, "Swap A/B");
-                                        ui.checkbox(&mut preset.invert_direction_a, "Invert A");
-                                        ui.checkbox(&mut preset.invert_direction_b, "Invert B");
+                                    match preset.orientation_source {
+                                        EspOrientationSource::Angles => {
+                                            angle_unit(ui, "Yaw", preset.id, &mut preset.yaw_unit);
+                                            angle_unit(ui, "Pitch", preset.id, &mut preset.pitch_unit);
+                                        }
+                                        EspOrientationSource::DirectionPairPitch => {
+                                            ui.label(RichText::new("Yaw = atan2(Dir B, Dir A)").weak());
+                                            angle_unit(ui, "Pitch", preset.id, &mut preset.pitch_unit);
+                                            ui.checkbox(&mut preset.swap_direction_pair, "Swap A/B");
+                                            ui.checkbox(&mut preset.invert_direction_a, "Invert A");
+                                            ui.checkbox(&mut preset.invert_direction_b, "Invert B");
+                                        }
+                                        EspOrientationSource::ViewProjMatrix => {
+                                            ui.label(RichText::new("GPU 4x4 ViewProj matrix drives exact clip-space projection.").weak());
+                                        }
                                     }
                                 });
                             });

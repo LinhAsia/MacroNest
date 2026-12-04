@@ -348,6 +348,45 @@ static bool ProjectPoint(
     return true;
 }
 
+static inline void MulRowMajorMat4(const float pt[3], const float m[16], float outClip[4]) {
+    outClip[0] = pt[0] * m[0] + pt[1] * m[4] + pt[2] * m[8] + m[12];
+    outClip[1] = pt[0] * m[1] + pt[1] * m[5] + pt[2] * m[9] + m[13];
+    outClip[2] = pt[0] * m[2] + pt[1] * m[6] + pt[2] * m[10] + m[14];
+    outClip[3] = pt[0] * m[3] + pt[1] * m[7] + pt[2] * m[11] + m[15];
+}
+
+static bool ProjectMatrixPoint(
+    const InGamePresetSpec& p,
+    const ResolvedOptics& opt,
+    const float target[3],
+    const float camera[3],
+    bool hasCam,
+    const float vpMat[16],
+    float& outNx,
+    float& outNy,
+    float& outDist,
+    bool& outInFront,
+    bool& outOnScreen
+) {
+    float vSign = p.inv_vert ? -1.0f : 1.0f;
+    float adj[3] = {target[0], target[1] + opt.targetVertOffset * vSign, target[2]};
+    float clip[4] = {};
+    MulRowMajorMat4(adj, vpMat, clip);
+    float dist = hasCam ? hypotf(hypotf(adj[0] - camera[0], adj[1] - camera[1]), adj[2] - camera[2]) : 0.0f;
+    float wSafe = fabsf(clip[3]) < 1e-4f ? (clip[3] < 0.0f ? -1e-4f : 1e-4f) : clip[3];
+    float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
+    float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
+    float tx = (clip[0] / wSafe) * hm;
+    float ty = (clip[1] / wSafe) * vm;
+    if (!isfinite(tx) || !isfinite(ty) || !isfinite(dist)) return false;
+    outNx = tx;
+    outNy = ty;
+    outDist = dist;
+    outInFront = clip[3] > 0.05f && clip[2] >= 0.0f;
+    outOnScreen = outInFront && fabsf(tx) < 1.0f && fabsf(ty) < 1.0f;
+    return true;
+}
+
 // ============================================================
 // Batch 2D Geometry Builders
 // ============================================================
@@ -545,24 +584,39 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
         EvalOptionalOverride(p.scr_x_expr, &opt.screenOffX);
         EvalOptionalOverride(p.scr_y_expr, &opt.screenOffY);
 
-        float cam[3];
-        if (!EvalValue(p.cam_x, &cam[0]) || !EvalValue(p.cam_y, &cam[1]) || !EvalValue(p.cam_z, &cam[2])) {
-            continue;
-        }
+        float cam[3] = {0.0f, 0.0f, 0.0f};
+        bool hasCam = false;
         float yaw = 0.0f, pitch = 0.0f;
-        if (p.orientation_source == 0) {
-            if (!EvalValue(p.cam_yaw, &yaw) || !EvalValue(p.cam_pitch, &pitch)) continue;
+        float vpMat[16] = {};
+        if (p.orientation_source == 2) {
+            uint64_t matAddr = 0;
+            if (!EvalChainAddress(p.view_proj_matrix, 0, -1, &matAddr)) continue;
+            if (!SafeReadBytes(matAddr, vpMat, sizeof(vpMat))) continue;
+            bool matOk = true;
+            for (int k = 0; k < 16; ++k) {
+                if (!isfinite(vpMat[k])) { matOk = false; break; }
+            }
+            if (!matOk) continue;
+            hasCam = EvalValue(p.cam_x, &cam[0]) && EvalValue(p.cam_y, &cam[1]) && EvalValue(p.cam_z, &cam[2]);
         } else {
-            float da = 0.0f, db = 0.0f;
-            if (!EvalValue(p.cam_dir_a, &da) || !EvalValue(p.cam_dir_b, &db) || !EvalValue(p.cam_pitch, &pitch)) continue;
-            if (p.swap_dir_pair) { float tmp = da; da = db; db = tmp; }
-            if (p.inv_dir_a) da = -da;
-            if (p.inv_dir_b) db = -db;
-            float dm = (isfinite(opt.dirMult) && fabsf(opt.dirMult) > 1e-6f) ? opt.dirMult : 1.0f;
-            db *= dm;
-            if (fabsf(da) <= 1e-6f && fabsf(db) <= 1e-6f) continue;
-            yaw = atan2f(db, da);
-            if (p.yaw_unit == 0) yaw *= (180.0f / kPi);
+            if (!EvalValue(p.cam_x, &cam[0]) || !EvalValue(p.cam_y, &cam[1]) || !EvalValue(p.cam_z, &cam[2])) {
+                continue;
+            }
+            hasCam = true;
+            if (p.orientation_source == 0) {
+                if (!EvalValue(p.cam_yaw, &yaw) || !EvalValue(p.cam_pitch, &pitch)) continue;
+            } else {
+                float da = 0.0f, db = 0.0f;
+                if (!EvalValue(p.cam_dir_a, &da) || !EvalValue(p.cam_dir_b, &db) || !EvalValue(p.cam_pitch, &pitch)) continue;
+                if (p.swap_dir_pair) { float tmp = da; da = db; db = tmp; }
+                if (p.inv_dir_a) da = -da;
+                if (p.inv_dir_b) db = -db;
+                float dm = (isfinite(opt.dirMult) && fabsf(opt.dirMult) > 1e-6f) ? opt.dirMult : 1.0f;
+                db *= dm;
+                if (fabsf(da) <= 1e-6f && fabsf(db) <= 1e-6f) continue;
+                yaw = atan2f(db, da);
+                if (p.yaw_unit == 0) yaw *= (180.0f / kPi);
+            }
         }
 
         uint32_t eCount = p.entity_list_enabled ? (p.entity_count <= 512 ? p.entity_count : 512) : 1;
@@ -581,9 +635,10 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                     !SafeReadValueAsFloat(zAddr, p.entity_root.value_type, &tgt[2])) {
                     continue;
                 }
+                if (tgt[0] == 0.0f && tgt[1] == 0.0f && tgt[2] == 0.0f) continue;
             }
 
-            if (p.dist_filter_enabled) {
+            if (p.dist_filter_enabled && hasCam) {
                 float ddx = tgt[0] - cam[0], ddy = tgt[1] - cam[1], ddz = tgt[2] - cam[2];
                 float d3 = hypotf(hypotf(ddx, ddy), ddz);
                 if (d3 < p.dist_min || (p.dist_max > 0.0f && d3 > p.dist_max)) continue;
@@ -591,54 +646,96 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
 
             float nx = 0.0f, ny = 0.0f, dist = 0.0f;
             bool inFront = false, onScreen = false;
-            if (!ProjectPoint(p, opt, tgt, cam, yaw, pitch, aspect, nx, ny, dist, inFront, onScreen)) continue;
+            bool projOk = (p.orientation_source == 2)
+                ? ProjectMatrixPoint(p, opt, tgt, cam, hasCam, vpMat, nx, ny, dist, inFront, onScreen)
+                : ProjectPoint(p, opt, tgt, cam, yaw, pitch, aspect, nx, ny, dist, inFront, onScreen);
+            if (!projOk) continue;
 
             const uint8_t* rgba = (ei < p.custom_color_count && ei < 16) ? p.custom_colors[ei] : p.color;
             if (rgba[3] == 0) rgba = p.color;
             uint32_t col = PackColor(rgba, bgra);
             float thick = p.thickness < 1.0f ? 1.0f : p.thickness;
 
-            if (!onScreen) {
-                if (p.marker_kind == 4) {
-                    // Draw visible clipped 3D box corners even when center is slightly off-screen
-                    float hx = (fabsf(p.world_box_width) > 0.05f ? fabsf(p.world_box_width) : 1.0f) * 0.5f;
-                    float hd = (fabsf(p.world_box_depth) > 0.05f ? fabsf(p.world_box_depth) : 1.0f) * 0.5f;
-                    float hh = (fabsf(p.world_box_height) > 0.05f ? fabsf(p.world_box_height) : 1.2f) * 0.5f;
-                    float vPts[8][3] = {};
+            auto emitBox3D = [&](bool drawFill, float& ioBottomY) -> bool {
+                float hx = (fabsf(p.world_box_width) > 0.05f ? fabsf(p.world_box_width) : 1.0f) * 0.5f;
+                float hd = (fabsf(p.world_box_depth) > 0.05f ? fabsf(p.world_box_depth) : 1.0f) * 0.5f;
+                float hh = (fabsf(p.world_box_height) > 0.05f ? fabsf(p.world_box_height) : 1.2f) * 0.5f;
+                float cPts[8][3] = {};
+                if (p.orientation_source == 2) {
+                    float vSign = p.inv_vert ? -1.0f : 1.0f;
+                    float cy = tgt[1] + opt.targetVertOffset * vSign;
+                    for (int ci = 0; ci < 8; ++ci) {
+                        float corner[3] = {
+                            tgt[0] + ((ci & 1) ? hx : -hx),
+                            cy + ((ci & 4) ? hh : -hh),
+                            tgt[2] + ((ci & 2) ? hd : -hd)
+                        };
+                        float clip[4] = {};
+                        MulRowMajorMat4(corner, vpMat, clip);
+                        cPts[ci][0] = clip[0];
+                        cPts[ci][1] = clip[1];
+                        cPts[ci][2] = clip[3];
+                    }
+                } else {
                     float tanX = 1.0f, tanY = 1.0f, dummyD = 0.0f;
-                    bool cornersOk = true;
                     for (int ci = 0; ci < 8; ++ci) {
                         float corner[3] = {
                             tgt[0] + ((ci & 1) ? hx : -hx),
                             tgt[1] + ((ci & 2) ? hd : -hd),
                             tgt[2] + ((ci & 4) ? hh : -hh)
                         };
-                        if (!ProjectPointView(p, opt, corner, cam, yaw, pitch, aspect, vPts[ci][0], vPts[ci][1], vPts[ci][2], tanX, tanY, dummyD)) {
-                            cornersOk = false;
-                            break;
+                        float cr = 0.0f, cu = 0.0f, cd = 0.0f;
+                        if (!ProjectPointView(p, opt, corner, cam, yaw, pitch, aspect, cr, cu, cd, tanX, tanY, dummyD)) {
+                            return false;
+                        }
+                        cPts[ci][0] = cr / tanX;
+                        cPts[ci][1] = cu / tanY;
+                        cPts[ci][2] = cd;
+                    }
+                }
+                float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
+                float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
+                const float nearD = 0.05f;
+                auto projClipPt = [&](float cx, float cy, float cw, float& ox, float& oy) {
+                    ox = ((cx / cw) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
+                    oy = (1.0f - (cy / cw) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
+                };
+                if (drawFill && p.filled) {
+                    static const int kFaces[6][4] = {{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+                    uint8_t fillRgba[4] = {rgba[0], rgba[1], rgba[2], (uint8_t)((rgba[3] / 5) < 24 ? 24 : (rgba[3] / 5))};
+                    uint32_t fillCol = PackColor(fillRgba, bgra);
+                    for (int f = 0; f < 6; ++f) {
+                        const int* q = kFaces[f];
+                        if (cPts[q[0]][2] > nearD && cPts[q[1]][2] > nearD && cPts[q[2]][2] > nearD && cPts[q[3]][2] > nearD) {
+                            float fx[4], fy[4];
+                            for (int k = 0; k < 4; ++k) projClipPt(cPts[q[k]][0], cPts[q[k]][1], cPts[q[k]][2], fx[k], fy[k]);
+                            PushQuad(fx[0], fy[0], fx[1], fy[1], fx[2], fy[2], fx[3], fy[3], kWhiteU, kWhiteV, kWhiteU, kWhiteV, fillCol, invW, invH, ndc);
                         }
                     }
-                    if (cornersOk) {
-                        static const int kEdges[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
-                        float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
-                        float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
-                        const float nearD = 0.05f;
-                        bool anyEdge = false;
-                        for (int e = 0; e < 12; ++e) {
-                            float ar = vPts[kEdges[e][0]][0], au = vPts[kEdges[e][0]][1], ad = vPts[kEdges[e][0]][2];
-                            float br = vPts[kEdges[e][1]][0], bu = vPts[kEdges[e][1]][1], bd = vPts[kEdges[e][1]][2];
-                            if (ad < nearD && bd < nearD) continue;
-                            if (ad < nearD) { float t = (nearD - ad) / (bd - ad); ar += (br - ar) * t; au += (bu - au) * t; ad = nearD; }
-                            else if (bd < nearD) { float t = (nearD - bd) / (ad - bd); br += (ar - br) * t; bu += (au - bu) * t; bd = nearD; }
-                            float ax = (ar / (ad * tanX) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
-                            float ay = (1.0f - au / (ad * tanY) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
-                            float bx = (br / (bd * tanX) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
-                            float by = (1.0f - bu / (bd * tanY) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
-                            PushLine(ax, ay, bx, by, thick, col, invW, invH, ndc);
-                            anyEdge = true;
-                        }
-                        if (anyEdge && !inFront) continue;
-                    }
+                }
+                static const int kEdges[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
+                bool anyEdge = false;
+                for (int e = 0; e < 12; ++e) {
+                    float ax = cPts[kEdges[e][0]][0], ay = cPts[kEdges[e][0]][1], aw = cPts[kEdges[e][0]][2];
+                    float bx = cPts[kEdges[e][1]][0], by = cPts[kEdges[e][1]][1], bw = cPts[kEdges[e][1]][2];
+                    if (aw < nearD && bw < nearD) continue;
+                    if (aw < nearD) { float t = (nearD - aw) / (bw - aw); ax += (bx - ax) * t; ay += (by - ay) * t; aw = nearD; }
+                    else if (bw < nearD) { float t = (nearD - bw) / (aw - bw); bx += (ax - bx) * t; by += (ay - by) * t; bw = nearD; }
+                    float sx0 = 0.0f, sy0 = 0.0f, sx1 = 0.0f, sy1 = 0.0f;
+                    projClipPt(ax, ay, aw, sx0, sy0);
+                    projClipPt(bx, by, bw, sx1, sy1);
+                    PushLine(sx0, sy0, sx1, sy1, thick, col, invW, invH, ndc);
+                    if (sy0 > ioBottomY) ioBottomY = sy0;
+                    if (sy1 > ioBottomY) ioBottomY = sy1;
+                    anyEdge = true;
+                }
+                return anyEdge;
+            };
+
+            if (!onScreen) {
+                if (p.marker_kind == 4) {
+                    float dummyBottom = 0.0f;
+                    if (emitBox3D(false, dummyBottom) && !inFront) continue;
                 }
                 if (p.show_tracer && p.clamp_offscreen_tracer) {
                     float dirX = inFront ? nx : -nx;
@@ -685,61 +782,7 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                 PushText(px + p.text_offset_x, py + p.text_offset_y, p.text_font_size * mScale, txt, col, shadowCol, invW, invH, ndc);
                 markerBottom = py + 10.0f;
             } else if (p.marker_kind == 4) { // Box3D
-                float hx = (fabsf(p.world_box_width) > 0.05f ? fabsf(p.world_box_width) : 1.0f) * 0.5f;
-                float hd = (fabsf(p.world_box_depth) > 0.05f ? fabsf(p.world_box_depth) : 1.0f) * 0.5f;
-                float hh = (fabsf(p.world_box_height) > 0.05f ? fabsf(p.world_box_height) : 1.2f) * 0.5f;
-                float vPts[8][3] = {};
-                float tanX = 1.0f, tanY = 1.0f, dummyD = 0.0f;
-                bool cornersOk = true;
-                for (int ci = 0; ci < 8; ++ci) {
-                    float corner[3] = {
-                        tgt[0] + ((ci & 1) ? hx : -hx),
-                        tgt[1] + ((ci & 2) ? hd : -hd),
-                        tgt[2] + ((ci & 4) ? hh : -hh)
-                    };
-                    if (!ProjectPointView(p, opt, corner, cam, yaw, pitch, aspect, vPts[ci][0], vPts[ci][1], vPts[ci][2], tanX, tanY, dummyD)) {
-                        cornersOk = false;
-                        break;
-                    }
-                }
-                if (cornersOk) {
-                    float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
-                    float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
-                    const float nearD = 0.05f;
-                    auto projPt = [&](float r, float u, float d, float& ox, float& oy) {
-                        ox = (r / (d * tanX) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
-                        oy = (1.0f - u / (d * tanY) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
-                    };
-                    if (p.filled) {
-                        static const int kFaces[6][4] = {{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
-                        uint8_t fillRgba[4] = {rgba[0], rgba[1], rgba[2], (uint8_t)((rgba[3] / 5) < 24 ? 24 : (rgba[3] / 5))};
-                        uint32_t fillCol = PackColor(fillRgba, bgra);
-                        for (int f = 0; f < 6; ++f) {
-                            const int* q = kFaces[f];
-                            if (vPts[q[0]][2] > nearD && vPts[q[1]][2] > nearD && vPts[q[2]][2] > nearD && vPts[q[3]][2] > nearD) {
-                                float fx[4], fy[4];
-                                for (int k = 0; k < 4; ++k) projPt(vPts[q[k]][0], vPts[q[k]][1], vPts[q[k]][2], fx[k], fy[k]);
-                                PushQuad(fx[0], fy[0], fx[1], fy[1], fx[2], fy[2], fx[3], fy[3], kWhiteU, kWhiteV, kWhiteU, kWhiteV, fillCol, invW, invH, ndc);
-                            }
-                        }
-                    }
-                    static const int kEdges[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
-                    float maxBottomY = py;
-                    for (int e = 0; e < 12; ++e) {
-                        float ar = vPts[kEdges[e][0]][0], au = vPts[kEdges[e][0]][1], ad = vPts[kEdges[e][0]][2];
-                        float br = vPts[kEdges[e][1]][0], bu = vPts[kEdges[e][1]][1], bd = vPts[kEdges[e][1]][2];
-                        if (ad < nearD && bd < nearD) continue;
-                        if (ad < nearD) { float t = (nearD - ad) / (bd - ad); ar += (br - ar) * t; au += (bu - au) * t; ad = nearD; }
-                        else if (bd < nearD) { float t = (nearD - bd) / (ad - bd); br += (ar - br) * t; bu += (au - bu) * t; bd = nearD; }
-                        float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
-                        projPt(ar, au, ad, ax, ay);
-                        projPt(br, bu, bd, bx, by);
-                        PushLine(ax, ay, bx, by, thick, col, invW, invH, ndc);
-                        if (ay > maxBottomY) maxBottomY = ay;
-                        if (by > maxBottomY) maxBottomY = by;
-                    }
-                    markerBottom = maxBottomY;
-                }
+                emitBox3D(true, markerBottom);
             }
 
             if (p.show_tracer) {
@@ -748,7 +791,7 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                 PushLine(ox, oy, px, py, thick, col, invW, invH, ndc);
             }
 
-            if (p.show_distance) {
+            if (p.show_distance && hasCam) {
                 char distBuf[32];
                 _snprintf_s(distBuf, sizeof(distBuf), _TRUNCATE, "%dm", (int)roundf(dist));
                 PushText(px, markerBottom + 10.0f, 13.0f, distBuf, col, shadowCol, invW, invH, ndc);
