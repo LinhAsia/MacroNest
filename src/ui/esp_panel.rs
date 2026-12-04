@@ -1509,11 +1509,13 @@ impl CrosshairApp {
                                             .selected_text(match preset.marker {
                                                 EspMarkerKind::Dot => "Dot",
                                                 EspMarkerKind::Box => "Box",
+                                                EspMarkerKind::Box3D => "3D Box",
                                                 EspMarkerKind::None => "None",
                                             })
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(&mut preset.marker, EspMarkerKind::Dot, "Dot");
                                                 ui.selectable_value(&mut preset.marker, EspMarkerKind::Box, "Box");
+                                                ui.selectable_value(&mut preset.marker, EspMarkerKind::Box3D, "3D Box");
                                                 ui.selectable_value(&mut preset.marker, EspMarkerKind::None, "None");
                                             });
                                         match preset.marker {
@@ -1530,6 +1532,14 @@ impl CrosshairApp {
                                                     ui.label("H:");
                                                     ui.add(DragValue::new(&mut preset.box_height).speed(1.0).range(2.0..=1000.0));
                                                 }
+                                            }
+                                            EspMarkerKind::Box3D => {
+                                                ui.label("W:");
+                                                ui.add(DragValue::new(&mut preset.world_box_width).speed(0.05).range(0.1..=100.0).suffix("m"));
+                                                ui.label("H:");
+                                                ui.add(DragValue::new(&mut preset.world_box_height).speed(0.05).range(0.1..=100.0).suffix("m"));
+                                                ui.label("D:");
+                                                ui.add(DragValue::new(&mut preset.world_box_depth).speed(0.05).range(0.1..=100.0).suffix("m"));
                                             }
                                             EspMarkerKind::None => {}
                                         }

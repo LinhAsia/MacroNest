@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     ffi::c_void,
-    mem::{offset_of, size_of},
+    mem::size_of,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -121,6 +121,10 @@ pub struct InGamePresetSpec {
     pub dot_radius: f32,
     pub box_width: f32,
     pub box_height: f32,
+    pub world_box_width: f32,
+    pub world_box_height: f32,
+    pub world_box_depth: f32,
+    pub _pad_box: u32,
     pub thickness: f32,
     pub text_font_size: f32,
     pub text_offset_x: f32,
@@ -555,14 +559,15 @@ impl InGameEspManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem::offset_of;
 
     #[test]
     fn ingame_abi_matches_cpp_layout() {
         assert_eq!(size_of::<InGameValueSource>(), 80);
-        assert_eq!(size_of::<InGamePresetSpec>(), 2008);
+        assert_eq!(size_of::<InGamePresetSpec>(), 2024);
         assert_eq!(size_of::<InGameDrawCmd>(), 96);
-        assert_eq!(size_of::<InGameEspShared>(), 65280);
+        assert_eq!(size_of::<InGameEspShared>(), 65408);
         assert_eq!(offset_of!(InGameEspShared, presets), 64);
-        assert_eq!(offset_of!(InGameEspShared, shapes), 16128);
+        assert_eq!(offset_of!(InGameEspShared, shapes), 16256);
     }
 }

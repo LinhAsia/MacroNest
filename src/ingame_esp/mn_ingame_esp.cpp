@@ -227,7 +227,7 @@ struct ResolvedOptics {
     float screenOffY;
 };
 
-static bool ProjectPoint(
+static bool ProjectPointView(
     const InGamePresetSpec& p,
     const ResolvedOptics& opt,
     const float target[3],
@@ -235,11 +235,12 @@ static bool ProjectPoint(
     float yaw,
     float pitch,
     float aspect,
-    float& outNx,
-    float& outNy,
-    float& outDist,
-    bool& outInFront,
-    bool& outOnScreen
+    float& outRight,
+    float& outUp,
+    float& outDepth,
+    float& outTanX,
+    float& outTanY,
+    float& outDist
 ) {
     float dx = target[0] - camera[0];
     float dy = target[1] - camera[1];
@@ -306,11 +307,38 @@ static bool ProjectPoint(
         halfFovY = atanf(tanf(halfFovX) / asp);
     }
 
+    outRight = cr;
+    outUp = cu;
+    outDepth = cd;
+    outTanX = tanf(halfFovX);
+    outTanY = tanf(halfFovY);
+    outDist = dist;
+    return isfinite(cr) && isfinite(cu) && isfinite(cd) && isfinite(dist);
+}
+
+static bool ProjectPoint(
+    const InGamePresetSpec& p,
+    const ResolvedOptics& opt,
+    const float target[3],
+    const float camera[3],
+    float yaw,
+    float pitch,
+    float aspect,
+    float& outNx,
+    float& outNy,
+    float& outDist,
+    bool& outInFront,
+    bool& outOnScreen
+) {
+    float cr = 0.0f, cu = 0.0f, cd = 0.0f, tanX = 1.0f, tanY = 1.0f, dist = 0.0f;
+    if (!ProjectPointView(p, opt, target, camera, yaw, pitch, aspect, cr, cu, cd, tanX, tanY, dist)) {
+        return false;
+    }
     float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
     float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
-    float tx = cr / (cd * tanf(halfFovX)) * hm;
-    float ty = cu / (cd * tanf(halfFovY)) * vm;
-    if (!isfinite(tx) || !isfinite(ty) || !isfinite(dist)) return false;
+    float tx = cr / (cd * tanX) * hm;
+    float ty = cu / (cd * tanY) * vm;
+    if (!isfinite(tx) || !isfinite(ty)) return false;
 
     outNx = tx;
     outNy = ty;
@@ -571,6 +599,47 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
             float thick = p.thickness < 1.0f ? 1.0f : p.thickness;
 
             if (!onScreen) {
+                if (p.marker_kind == 4) {
+                    // Draw visible clipped 3D box corners even when center is slightly off-screen
+                    float hx = (fabsf(p.world_box_width) > 0.05f ? fabsf(p.world_box_width) : 1.0f) * 0.5f;
+                    float hd = (fabsf(p.world_box_depth) > 0.05f ? fabsf(p.world_box_depth) : 1.0f) * 0.5f;
+                    float hh = (fabsf(p.world_box_height) > 0.05f ? fabsf(p.world_box_height) : 1.2f) * 0.5f;
+                    float vPts[8][3] = {};
+                    float tanX = 1.0f, tanY = 1.0f, dummyD = 0.0f;
+                    bool cornersOk = true;
+                    for (int ci = 0; ci < 8; ++ci) {
+                        float corner[3] = {
+                            tgt[0] + ((ci & 1) ? hx : -hx),
+                            tgt[1] + ((ci & 2) ? hd : -hd),
+                            tgt[2] + ((ci & 4) ? hh : -hh)
+                        };
+                        if (!ProjectPointView(p, opt, corner, cam, yaw, pitch, aspect, vPts[ci][0], vPts[ci][1], vPts[ci][2], tanX, tanY, dummyD)) {
+                            cornersOk = false;
+                            break;
+                        }
+                    }
+                    if (cornersOk) {
+                        static const int kEdges[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
+                        float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
+                        float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
+                        const float nearD = 0.05f;
+                        bool anyEdge = false;
+                        for (int e = 0; e < 12; ++e) {
+                            float ar = vPts[kEdges[e][0]][0], au = vPts[kEdges[e][0]][1], ad = vPts[kEdges[e][0]][2];
+                            float br = vPts[kEdges[e][1]][0], bu = vPts[kEdges[e][1]][1], bd = vPts[kEdges[e][1]][2];
+                            if (ad < nearD && bd < nearD) continue;
+                            if (ad < nearD) { float t = (nearD - ad) / (bd - ad); ar += (br - ar) * t; au += (bu - au) * t; ad = nearD; }
+                            else if (bd < nearD) { float t = (nearD - bd) / (ad - bd); br += (ar - br) * t; bu += (au - bu) * t; bd = nearD; }
+                            float ax = (ar / (ad * tanX) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
+                            float ay = (1.0f - au / (ad * tanY) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
+                            float bx = (br / (bd * tanX) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
+                            float by = (1.0f - bu / (bd * tanY) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
+                            PushLine(ax, ay, bx, by, thick, col, invW, invH, ndc);
+                            anyEdge = true;
+                        }
+                        if (anyEdge && !inFront) continue;
+                    }
+                }
                 if (p.show_tracer && p.clamp_offscreen_tracer) {
                     float dirX = inFront ? nx : -nx;
                     float dirY = inFront ? -ny : ny;
@@ -615,6 +684,62 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
                 strncpy_s(txt, p.marker_text, 47);
                 PushText(px + p.text_offset_x, py + p.text_offset_y, p.text_font_size * mScale, txt, col, shadowCol, invW, invH, ndc);
                 markerBottom = py + 10.0f;
+            } else if (p.marker_kind == 4) { // Box3D
+                float hx = (fabsf(p.world_box_width) > 0.05f ? fabsf(p.world_box_width) : 1.0f) * 0.5f;
+                float hd = (fabsf(p.world_box_depth) > 0.05f ? fabsf(p.world_box_depth) : 1.0f) * 0.5f;
+                float hh = (fabsf(p.world_box_height) > 0.05f ? fabsf(p.world_box_height) : 1.2f) * 0.5f;
+                float vPts[8][3] = {};
+                float tanX = 1.0f, tanY = 1.0f, dummyD = 0.0f;
+                bool cornersOk = true;
+                for (int ci = 0; ci < 8; ++ci) {
+                    float corner[3] = {
+                        tgt[0] + ((ci & 1) ? hx : -hx),
+                        tgt[1] + ((ci & 2) ? hd : -hd),
+                        tgt[2] + ((ci & 4) ? hh : -hh)
+                    };
+                    if (!ProjectPointView(p, opt, corner, cam, yaw, pitch, aspect, vPts[ci][0], vPts[ci][1], vPts[ci][2], tanX, tanY, dummyD)) {
+                        cornersOk = false;
+                        break;
+                    }
+                }
+                if (cornersOk) {
+                    float hm = (isfinite(opt.hProjMult) && opt.hProjMult >= 0.0f) ? opt.hProjMult : 1.0f;
+                    float vm = (isfinite(opt.vProjMult) && opt.vProjMult >= 0.0f) ? opt.vProjMult : 1.0f;
+                    const float nearD = 0.05f;
+                    auto projPt = [&](float r, float u, float d, float& ox, float& oy) {
+                        ox = (r / (d * tanX) * hm + 1.0f) * 0.5f * (float)vpW + opt.screenOffX + p.marker_offset_x;
+                        oy = (1.0f - u / (d * tanY) * vm) * 0.5f * (float)vpH + opt.screenOffY + p.marker_offset_y;
+                    };
+                    if (p.filled) {
+                        static const int kFaces[6][4] = {{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+                        uint8_t fillRgba[4] = {rgba[0], rgba[1], rgba[2], (uint8_t)((rgba[3] / 5) < 24 ? 24 : (rgba[3] / 5))};
+                        uint32_t fillCol = PackColor(fillRgba, bgra);
+                        for (int f = 0; f < 6; ++f) {
+                            const int* q = kFaces[f];
+                            if (vPts[q[0]][2] > nearD && vPts[q[1]][2] > nearD && vPts[q[2]][2] > nearD && vPts[q[3]][2] > nearD) {
+                                float fx[4], fy[4];
+                                for (int k = 0; k < 4; ++k) projPt(vPts[q[k]][0], vPts[q[k]][1], vPts[q[k]][2], fx[k], fy[k]);
+                                PushQuad(fx[0], fy[0], fx[1], fy[1], fx[2], fy[2], fx[3], fy[3], kWhiteU, kWhiteV, kWhiteU, kWhiteV, fillCol, invW, invH, ndc);
+                            }
+                        }
+                    }
+                    static const int kEdges[12][2] = {{0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7}};
+                    float maxBottomY = py;
+                    for (int e = 0; e < 12; ++e) {
+                        float ar = vPts[kEdges[e][0]][0], au = vPts[kEdges[e][0]][1], ad = vPts[kEdges[e][0]][2];
+                        float br = vPts[kEdges[e][1]][0], bu = vPts[kEdges[e][1]][1], bd = vPts[kEdges[e][1]][2];
+                        if (ad < nearD && bd < nearD) continue;
+                        if (ad < nearD) { float t = (nearD - ad) / (bd - ad); ar += (br - ar) * t; au += (bu - au) * t; ad = nearD; }
+                        else if (bd < nearD) { float t = (nearD - bd) / (ad - bd); br += (ar - br) * t; bu += (au - bu) * t; bd = nearD; }
+                        float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
+                        projPt(ar, au, ad, ax, ay);
+                        projPt(br, bu, bd, bx, by);
+                        PushLine(ax, ay, bx, by, thick, col, invW, invH, ndc);
+                        if (ay > maxBottomY) maxBottomY = ay;
+                        if (by > maxBottomY) maxBottomY = by;
+                    }
+                    markerBottom = maxBottomY;
+                }
             }
 
             if (p.show_tracer) {
@@ -1013,31 +1138,39 @@ static Dx11State g_dx11;
 static Dx9State g_dx9;
 
 static bool ReadSharedSnapshot(InGameEspShared& out) {
+    static InGameEspShared s_staging = {};
+    static bool s_hasLastGood = false;
     volatile InGameEspShared* s = g_shared;
     if (!s || s->magic != INGAME_MAGIC || s->version != INGAME_VERSION) return false;
-    if (s->unload) return false;
+    if (s->unload) {
+        s_hasLastGood = false;
+        return false;
+    }
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
         uint32_t seq1 = s->seq;
         MemoryBarrier();
         if (seq1 & 1u) continue;
-        // Copy header + active presets + active shapes only
-        memcpy(&out, (const void*)s, offsetof(InGameEspShared, presets));
-        uint32_t pc = out.preset_count <= MAX_INGAME_PRESETS ? out.preset_count : MAX_INGAME_PRESETS;
-        uint32_t sc = out.shape_count <= MAX_INGAME_SHAPES ? out.shape_count : MAX_INGAME_SHAPES;
-        if (pc > 0) memcpy(out.presets, (const void*)s->presets, pc * sizeof(InGamePresetSpec));
-        if (sc > 0) memcpy(out.shapes, (const void*)s->shapes, sc * sizeof(InGameDrawCmd));
+        memcpy(&s_staging, (const void*)s, offsetof(InGameEspShared, presets));
+        uint32_t pc = s_staging.preset_count <= MAX_INGAME_PRESETS ? s_staging.preset_count : MAX_INGAME_PRESETS;
+        uint32_t sc = s_staging.shape_count <= MAX_INGAME_SHAPES ? s_staging.shape_count : MAX_INGAME_SHAPES;
+        if (pc > 0) memcpy(s_staging.presets, (const void*)s->presets, pc * sizeof(InGamePresetSpec));
+        if (sc > 0) memcpy(s_staging.shapes, (const void*)s->shapes, sc * sizeof(InGameDrawCmd));
         MemoryBarrier();
         uint32_t seq2 = s->seq;
         if (seq1 == seq2) {
             uint64_t now = GetTickCount64();
-            if (out.heartbeat_ms != 0 && now > out.heartbeat_ms && (now - out.heartbeat_ms) > 5000) {
-                out.active = 0;
+            if (s_staging.heartbeat_ms != 0 && now > s_staging.heartbeat_ms && (now - s_staging.heartbeat_ms) > 5000) {
+                s_staging.active = 0;
             }
+            memcpy(&out, &s_staging, offsetof(InGameEspShared, presets));
+            if (pc > 0) memcpy(out.presets, s_staging.presets, pc * sizeof(InGamePresetSpec));
+            if (sc > 0) memcpy(out.shapes, s_staging.shapes, sc * sizeof(InGameDrawCmd));
+            s_hasLastGood = true;
             return true;
         }
     }
-    return false;
+    return s_hasLastGood;
 }
 
 // ============================================================

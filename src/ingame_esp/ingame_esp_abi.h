@@ -75,6 +75,10 @@ struct InGamePresetSpec {
     float dot_radius;
     float box_width;
     float box_height;
+    float world_box_width;
+    float world_box_height;
+    float world_box_depth;
+    uint32_t _pad_box;
     float thickness;
     float text_font_size;
     float text_offset_x;

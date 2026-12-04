@@ -8,6 +8,7 @@ pub enum EspMarkerKind {
     #[default]
     Dot,
     Box,
+    Box3D,
     None,
 }
 
@@ -96,6 +97,14 @@ fn default_selected_permutation() -> usize {
 
 fn default_entity_stride_level() -> u32 {
     1
+}
+
+fn default_world_box_extent() -> f32 {
+    1.0
+}
+
+fn default_world_box_height() -> f32 {
+    1.2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -255,6 +264,12 @@ pub struct EspPreset {
     pub dot_radius: f32,
     pub box_width: f32,
     pub box_height: f32,
+    #[serde(default = "default_world_box_extent")]
+    pub world_box_width: f32,
+    #[serde(default = "default_world_box_height")]
+    pub world_box_height: f32,
+    #[serde(default = "default_world_box_extent")]
+    pub world_box_depth: f32,
     pub svg_width: f32,
     pub svg_height: f32,
     pub image_width: f32,
@@ -400,6 +415,9 @@ impl EspPreset {
             dot_radius: 7.0,
             box_width: 44.0,
             box_height: 88.0,
+            world_box_width: 1.0,
+            world_box_height: 1.2,
+            world_box_depth: 1.0,
             svg_width: 44.0,
             svg_height: 88.0,
             image_width: 44.0,
@@ -1440,15 +1458,14 @@ pub(crate) struct EspProjection {
     pub on_screen: bool,
 }
 
-/// Projects a world position and keeps visibility metadata for non-rendering consumers.
-pub(crate) fn project_esp(
+pub(crate) fn project_esp_view(
     preset: &EspPreset,
     target: [f32; 3],
     camera: [f32; 3],
     yaw: f32,
     pitch: f32,
     aspect: f32,
-) -> Option<EspProjection> {
+) -> Option<(f32, f32, f32, f32, f32, f32)> {
     if !target.into_iter().chain(camera).all(f32::is_finite)
         || !yaw.is_finite()
         || !pitch.is_finite()
@@ -1523,6 +1540,20 @@ pub(crate) fn project_esp(
             (hx, hy)
         }
     };
+    Some((camera_right, camera_up, camera_depth, half_fov_x, half_fov_y, distance))
+}
+
+/// Projects a world position and keeps visibility metadata for non-rendering consumers.
+pub(crate) fn project_esp(
+    preset: &EspPreset,
+    target: [f32; 3],
+    camera: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+) -> Option<EspProjection> {
+    let (camera_right, camera_up, camera_depth, half_fov_x, half_fov_y, distance) =
+        project_esp_view(preset, target, camera, yaw, pitch, aspect)?;
     let horizontal_projection_multiplier = if preset.horizontal_projection_multiplier.is_finite() {
         preset.horizontal_projection_multiplier.max(0.0)
     } else {
@@ -1899,11 +1930,94 @@ pub fn esp_distance_screen_position(
                 let offset_y = y + radius + (thickness + 1) / 2 + 12;
                 (x, offset_y)
             }
-            EspMarkerKind::None => (x, y + 18),
+            EspMarkerKind::None | EspMarkerKind::Box3D => (x, y + 18),
         }
     } else {
         (x, y + 18)
     }
+}
+
+pub fn project_3d_box_wireframe(
+    preset: &EspPreset,
+    center: [f32; 3],
+    camera: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    aspect: f32,
+    screen_left: i32,
+    screen_top: i32,
+    screen_width: i32,
+    screen_height: i32,
+) -> (Vec<((i32, i32), (i32, i32))>, Option<(i32, i32, i32, i32)>) {
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 3), (3, 2), (2, 0),
+        (4, 5), (5, 7), (7, 6), (6, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let hx = (preset.world_box_width.abs().max(0.05)) * 0.5;
+    let hd = (preset.world_box_depth.abs().max(0.05)) * 0.5;
+    let hh = (preset.world_box_height.abs().max(0.05)) * 0.5;
+    let mut view_pts = [(0.0f32, 0.0f32, 0.0f32); 8];
+    let mut tan_x = 1.0f32;
+    let mut tan_y = 1.0f32;
+    for (idx, vp) in view_pts.iter_mut().enumerate() {
+        let sx = if (idx & 1) != 0 { hx } else { -hx };
+        let sy = if (idx & 2) != 0 { hd } else { -hd };
+        let sz = if (idx & 4) != 0 { hh } else { -hh };
+        let corner = [center[0] + sx, center[1] + sy, center[2] + sz];
+        let Some((r, u, d, hfx, hfy, _)) = project_esp_view(preset, corner, camera, yaw, pitch, aspect) else {
+            return (Vec::new(), None);
+        };
+        *vp = (r, u, d);
+        tan_x = hfx.tan();
+        tan_y = hfy.tan();
+    }
+    let hm = if preset.horizontal_projection_multiplier.is_finite() {
+        preset.horizontal_projection_multiplier.max(0.0)
+    } else {
+        1.0
+    };
+    let vm = if preset.vertical_projection_multiplier.is_finite() {
+        preset.vertical_projection_multiplier.max(0.0)
+    } else {
+        1.0
+    };
+    let to_screen = |r: f32, u: f32, d: f32| -> (i32, i32) {
+        let nx = r / (d * tan_x) * hm;
+        let ny = u / (d * tan_y) * vm;
+        let px = screen_left as f32 + (nx + 1.0) * 0.5 * screen_width as f32 + preset.screen_offset_x + preset.marker_offset_x;
+        let py = screen_top as f32 + (1.0 - ny) * 0.5 * screen_height as f32 + preset.screen_offset_y + preset.marker_offset_y;
+        (px.round().clamp(-16384.0, 16384.0) as i32, py.round().clamp(-16384.0, 16384.0) as i32)
+    };
+    let near = 0.05f32;
+    let mut segments = Vec::with_capacity(12);
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for (a_i, b_i) in EDGES {
+        let mut a = view_pts[a_i];
+        let mut b = view_pts[b_i];
+        if a.2 < near && b.2 < near {
+            continue;
+        }
+        if a.2 < near {
+            let t = (near - a.2) / (b.2 - a.2);
+            a = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, near);
+        } else if b.2 < near {
+            let t = (near - b.2) / (a.2 - b.2);
+            b = (b.0 + (a.0 - b.0) * t, b.1 + (a.1 - b.1) * t, near);
+        }
+        let p0 = to_screen(a.0, a.1, a.2);
+        let p1 = to_screen(b.0, b.1, b.2);
+        min_x = min_x.min(p0.0).min(p1.0);
+        min_y = min_y.min(p0.1).min(p1.1);
+        max_x = max_x.max(p0.0).max(p1.0);
+        max_y = max_y.max(p0.1).max(p1.1);
+        segments.push((p0, p1));
+    }
+    let bounds = (!segments.is_empty()).then_some((min_x, min_y, max_x.max(min_x + 2), max_y.max(min_y + 2)));
+    (segments, bounds)
 }
 
 #[cfg(test)]
@@ -2658,6 +2772,19 @@ mod tests {
         let json = serde_json::to_string(&in_game).unwrap();
         let parsed: EspPreset = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.render_mode, super::EspRenderMode::InGameHook);
+
+        let mut box3d = h_preset.clone();
+        box3d.marker = EspMarkerKind::Box3D;
+        box3d.world_box_width = 1.0;
+        box3d.world_box_height = 1.2;
+        box3d.world_box_depth = 1.0;
+        let (segs_far, b_far) = super::project_3d_box_wireframe(&box3d, [20.0, 0.0, 0.0], [0.0; 3], 0.0, 0.0, 16.0 / 9.0, 0, 0, 1920, 1080);
+        let (segs_near, b_near) = super::project_3d_box_wireframe(&box3d, [1.0, 0.0, 0.0], [0.0; 3], 0.0, 0.0, 16.0 / 9.0, 0, 0, 1920, 1080);
+        assert_eq!(segs_far.len(), 12);
+        assert_eq!(segs_near.len(), 12);
+        let bf = b_far.unwrap();
+        let bn = b_near.unwrap();
+        assert!((bn.2 - bn.0) > (bf.2 - bf.0));
     }
 }
 

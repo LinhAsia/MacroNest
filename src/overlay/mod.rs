@@ -27444,6 +27444,7 @@ mod windows_overlay {
             crate::model::EspMarkerSource::Geometry => match preset.marker {
                 crate::model::EspMarkerKind::Dot => 0,
                 crate::model::EspMarkerKind::Box => 1,
+                crate::model::EspMarkerKind::Box3D => 4,
                 crate::model::EspMarkerKind::None => 255,
             },
             _ => return None,
@@ -27512,6 +27513,10 @@ mod windows_overlay {
             dot_radius: preset.dot_radius,
             box_width: preset.box_width,
             box_height: preset.box_height,
+            world_box_width: preset.world_box_width,
+            world_box_height: preset.world_box_height,
+            world_box_depth: preset.world_box_depth,
+            _pad_box: 0,
             thickness: preset.thickness,
             text_font_size: preset.text_font_size,
             text_offset_x: preset.text_offset_x,
@@ -28787,6 +28792,41 @@ mod windows_overlay {
                     });
                     append_debug_info(&mut shapes, y - radius, y + radius);
                 }
+                crate::model::EspMarkerKind::Box3D => {
+                    let (segs, b3d) = crate::model::project_3d_box_wireframe(
+                        preset,
+                        target,
+                        camera,
+                        yaw,
+                        pitch,
+                        width as f32 / height as f32,
+                        left,
+                        top,
+                        width,
+                        height,
+                    );
+                    for ((x1, y1), (x2, y2)) in segs {
+                        shapes.push(GeometryRenderShape {
+                            bounds: (
+                                x1.min(x2) - thickness,
+                                y1.min(y2) - thickness,
+                                x1.max(x2) + thickness,
+                                y1.max(y2) + thickness,
+                            ),
+                            draw: GeometryRenderDraw::Line {
+                                x1,
+                                y1,
+                                x2,
+                                y2,
+                                stroke: color,
+                                thickness,
+                            },
+                        });
+                    }
+                    if let Some((_, by1, _, by2)) = b3d {
+                        append_debug_info(&mut shapes, by1, by2);
+                    }
+                }
                 crate::model::EspMarkerKind::Box => {
                     let (points, box_min_x, box_min_y, box_max_x, box_max_y) =
                         if let Some((bx1, by1, bx2, by2)) = aabb_box_coords {
@@ -28933,7 +28973,7 @@ mod windows_overlay {
                             (x, y)
                         }
                     }
-                    crate::model::EspMarkerKind::Box => {
+                crate::model::EspMarkerKind::Box => {
                         let (half_width, half_height) = if let Some((bx1, by1, bx2, by2)) = aabb_box_coords {
                             (((bx2 - bx1) / 2).max(1), ((by2 - by1) / 2).max(1))
                         } else {
@@ -28954,7 +28994,7 @@ mod windows_overlay {
                             (if dx > 0.0 { x + half_width } else { x - half_width }, y)
                         }
                     }
-                    crate::model::EspMarkerKind::None => (x, y),
+                    crate::model::EspMarkerKind::None | crate::model::EspMarkerKind::Box3D => (x, y),
                 },
                 _ => (x, y),
             };
