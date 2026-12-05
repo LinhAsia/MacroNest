@@ -21,14 +21,29 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 namespace {
 
 static const float kPi = 3.14159265358979323846f;
-static const int kTexW = 768;
-static const int kTexH = 14;
-static const float kWhiteU = (95.0f * 8.0f + 4.0f) / (float)kTexW;
-static const float kWhiteV = 7.0f / (float)kTexH;
+static const int kTexW = 512;
+static const int kTexH = 256;
+static const int kAtlasCols = 16;
+static const int kCellW = 32;
+static const int kCellH = 36;
+static const int kCellPad = 3;
+static const float kBaseFontPx = 24.0f;
+static const float kWhiteU = (15.0f * (float)kCellW + (float)kCellW * 0.5f) / (float)kTexW;
+static const float kWhiteV = (5.0f * (float)kCellH + (float)kCellH * 0.5f) / (float)kTexH;
+
+struct GlyphMetric {
+    float u0, v0, u1, v1;
+    float drawW, drawH;
+    float bearingX;
+    float advance;
+};
+static GlyphMetric g_glyphs[96] = {};
+static float g_lineHeight = 28.0f;
 
 struct Vertex2D {
     float x, y;
@@ -472,48 +487,187 @@ static void PushCircle(float cx, float cy, float radius, float t, bool filled, u
 static void PushText(float cx, float cy, float fontSize, const char* text, uint32_t col, uint32_t shadowCol, float invW, float invH, bool ndc) {
     if (!text || !text[0]) return;
     size_t len = strlen(text);
-    float scale = (fontSize > 4.0f ? fontSize : 14.0f) / 14.0f;
-    float gw = 8.0f * scale;
-    float gh = 14.0f * scale;
-    float startX = cx - (float)len * gw * 0.5f;
-    float startY = cy - gh * 0.5f;
+    float scale = (fontSize > 4.0f ? fontSize : 15.0f) / kBaseFontPx;
+    float totalW = 0.0f;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch < 32 || ch > 126) ch = ' ';
+        totalW += g_glyphs[ch - 32].advance * scale;
+    }
+    float gh = g_lineHeight * scale;
+    float startX = floorf(cx - totalW * 0.5f + 0.5f);
+    float startY = floorf(cy - gh * 0.5f + 0.5f);
 
     auto emitPass = [&](float ox, float oy, uint32_t c) {
+        float penX = startX + ox;
+        float py = startY + oy;
         for (size_t i = 0; i < len; ++i) {
             unsigned char ch = (unsigned char)text[i];
-            if (ch <= 32 || ch > 126) continue;
-            int idx = ch - 32;
-            float u0 = ((float)idx * 8.0f) / (float)kTexW;
-            float u1 = ((float)idx * 8.0f + 8.0f) / (float)kTexW;
-            float px = startX + (float)i * gw + ox;
-            float py = startY + oy;
-            PushQuad(px, py, px + gw, py, px + gw, py + gh, px, py + gh, u0, 0.0f, u1, 1.0f, c, invW, invH, ndc);
+            if (ch < 32 || ch > 126) continue;
+            const GlyphMetric& gm = g_glyphs[ch - 32];
+            if (ch > 32 && gm.drawW > 0.0f && gm.drawH > 0.0f) {
+                float px = penX + gm.bearingX * scale;
+                float pw = gm.drawW * scale;
+                float ph = gm.drawH * scale;
+                PushQuad(px, py, px + pw, py, px + pw, py + ph, px, py + ph, gm.u0, gm.v0, gm.u1, gm.v1, c, invW, invH, ndc);
+            }
+            penX += gm.advance * scale;
         }
     };
-    emitPass(1.0f, 1.0f, shadowCol);
+    emitPass(-1.0f, 0.0f, shadowCol);
+    emitPass(1.0f, 0.0f, shadowCol);
+    emitPass(0.0f, -1.0f, shadowCol);
+    emitPass(0.0f, 1.0f, shadowCol);
+    emitPass(1.0f, 1.5f, shadowCol);
     emitPass(0.0f, 0.0f, col);
 }
 
 static void BuildFontAtlasRGBA(std::vector<uint8_t>& outRgba) {
     outRgba.assign((size_t)kTexW * kTexH * 4, 0);
-    for (int g = 0; g < 95; ++g) {
-        for (int y = 0; y < kTexH; ++y) {
-            uint8_t row = kFont8x14[g][y];
-            for (int x = 0; x < 8; ++x) {
-                if ((row >> (7 - x)) & 1) {
-                    size_t off = ((size_t)y * kTexW + (g * 8 + x)) * 4;
-                    outRgba[off + 0] = 255;
-                    outRgba[off + 1] = 255;
-                    outRgba[off + 2] = 255;
-                    outRgba[off + 3] = 255;
+
+    bool gdiOk = false;
+    HDC hdc = CreateCompatibleDC(nullptr);
+    if (hdc) {
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = kTexW;
+        bmi.bmiHeader.biHeight = -kTexH;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* dibBits = nullptr;
+        HBITMAP dib = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+        if (dib && dibBits) {
+            HGDIOBJ oldBmp = SelectObject(hdc, dib);
+            memset(dibBits, 0, (size_t)kTexW * kTexH * 4);
+            HFONT font = CreateFontW(
+                -(int)kBaseFontPx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                ANSI_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI"
+            );
+            if (!font) {
+                font = CreateFontW(
+                    -(int)kBaseFontPx, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                    ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                    DEFAULT_PITCH | FF_SWISS, L"Arial"
+                );
+            }
+            if (font) {
+                HGDIOBJ oldFont = SelectObject(hdc, font);
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, RGB(255, 255, 255));
+                TEXTMETRICW tm = {};
+                if (GetTextMetricsW(hdc, &tm) && tm.tmHeight > 4) {
+                    int maxH = kCellH - 2 * kCellPad;
+                    g_lineHeight = (float)(tm.tmHeight <= maxH ? tm.tmHeight : maxH);
+                } else {
+                    g_lineHeight = (float)(kCellH - 2 * kCellPad);
+                }
+
+                for (int g = 0; g < 95; ++g) {
+                    int col = g % kAtlasCols;
+                    int row = g / kAtlasCols;
+                    int cellX = col * kCellW;
+                    int cellY = row * kCellH;
+                    wchar_t wch = (wchar_t)(32 + g);
+                    SIZE ext = {12, (LONG)g_lineHeight};
+                    GetTextExtentPoint32W(hdc, &wch, 1, &ext);
+                    ABC abc = {0, (UINT)ext.cx, 0};
+                    GetCharABCWidthsW(hdc, (UINT)wch, (UINT)wch, &abc);
+                    int glyphBoxW = (int)abc.abcB + 2;
+                    if (glyphBoxW < 2) glyphBoxW = ext.cx + 2;
+                    if (glyphBoxW > kCellW - 2 * kCellPad) glyphBoxW = kCellW - 2 * kCellPad;
+                    int glyphBoxH = (int)g_lineHeight;
+                    if (glyphBoxH > kCellH - 2 * kCellPad) glyphBoxH = kCellH - 2 * kCellPad;
+
+                    int drawX = cellX + kCellPad - abc.abcA;
+                    int drawY = cellY + kCellPad;
+                    RECT clipRc = {cellX + 1, cellY + 1, cellX + kCellW - 1, cellY + kCellH - 1};
+                    ExtTextOutW(hdc, drawX, drawY, ETO_CLIPPED, &clipRc, &wch, 1, nullptr);
+
+                    int adv = abc.abcA + (int)abc.abcB + abc.abcC;
+                    if (adv <= 0) adv = ext.cx > 0 ? ext.cx : 8;
+                    int uStart = cellX + kCellPad;
+                    int vStart = cellY + kCellPad;
+                    g_glyphs[g].u0 = (float)uStart / (float)kTexW;
+                    g_glyphs[g].v0 = (float)vStart / (float)kTexH;
+                    g_glyphs[g].u1 = (float)(uStart + glyphBoxW) / (float)kTexW;
+                    g_glyphs[g].v1 = (float)(vStart + glyphBoxH) / (float)kTexH;
+                    g_glyphs[g].drawW = (float)glyphBoxW;
+                    g_glyphs[g].drawH = (float)glyphBoxH;
+                    g_glyphs[g].bearingX = (float)abc.abcA;
+                    g_glyphs[g].advance = (float)adv;
+                }
+                GdiFlush();
+
+                const uint8_t* src = (const uint8_t*)dibBits;
+                for (int y = 0; y < kTexH; ++y) {
+                    for (int x = 0; x < kTexW; ++x) {
+                        size_t off = ((size_t)y * kTexW + x) * 4;
+                        uint8_t b = src[off + 0];
+                        uint8_t g = src[off + 1];
+                        uint8_t r = src[off + 2];
+                        uint8_t lum = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                        if (lum > 0) {
+                            float cov = powf((float)lum / 255.0f, 0.78f);
+                            uint8_t a = (uint8_t)(cov * 255.0f + 0.5f);
+                            outRgba[off + 0] = 255;
+                            outRgba[off + 1] = 255;
+                            outRgba[off + 2] = 255;
+                            outRgba[off + 3] = a;
+                        }
+                    }
+                }
+                SelectObject(hdc, oldFont);
+                DeleteObject(font);
+                gdiOk = true;
+            }
+            SelectObject(hdc, oldBmp);
+            DeleteObject(dib);
+        }
+        DeleteDC(hdc);
+    }
+
+    if (!gdiOk) {
+        g_lineHeight = 28.0f;
+        for (int g = 0; g < 95; ++g) {
+            int col = g % kAtlasCols;
+            int row = g / kAtlasCols;
+            int cellX = col * kCellW + kCellPad;
+            int cellY = row * kCellH + kCellPad;
+            for (int y = 0; y < 14; ++y) {
+                uint8_t bits = kFont8x14[g][y];
+                for (int x = 0; x < 8; ++x) {
+                    if ((bits >> (7 - x)) & 1) {
+                        for (int sy = 0; sy < 2; ++sy) {
+                            for (int sx = 0; sx < 2; ++sx) {
+                                size_t off = ((size_t)(cellY + y * 2 + sy) * kTexW + (cellX + x * 2 + sx)) * 4;
+                                outRgba[off + 0] = 255;
+                                outRgba[off + 1] = 255;
+                                outRgba[off + 2] = 255;
+                                outRgba[off + 3] = 255;
+                            }
+                        }
+                    }
                 }
             }
+            g_glyphs[g].u0 = (float)cellX / (float)kTexW;
+            g_glyphs[g].v0 = (float)cellY / (float)kTexH;
+            g_glyphs[g].u1 = (float)(cellX + 16) / (float)kTexW;
+            g_glyphs[g].v1 = (float)(cellY + 28) / (float)kTexH;
+            g_glyphs[g].drawW = 16.0f;
+            g_glyphs[g].drawH = 28.0f;
+            g_glyphs[g].bearingX = 0.0f;
+            g_glyphs[g].advance = 16.0f;
         }
     }
-    // Slot 95 = solid white 8x14
-    for (int y = 0; y < kTexH; ++y) {
-        for (int x = 0; x < 8; ++x) {
-            size_t off = ((size_t)y * kTexW + (95 * 8 + x)) * 4;
+
+    // Slot 95 (col 15, row 5) = solid white cell for lines, boxes, and circles
+    int wx0 = 15 * kCellW;
+    int wy0 = 5 * kCellH;
+    for (int y = 0; y < kCellH; ++y) {
+        for (int x = 0; x < kCellW; ++x) {
+            size_t off = ((size_t)(wy0 + y) * kTexW + (wx0 + x)) * 4;
             outRgba[off + 0] = 255;
             outRgba[off + 1] = 255;
             outRgba[off + 2] = 255;
@@ -1070,7 +1224,7 @@ struct Dx11State {
         if (FAILED(hrSrv)) { Release(); return false; }
 
         D3D11_SAMPLER_DESC sd = {};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -1344,8 +1498,8 @@ struct Dx9State {
         d->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
         d->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
         d->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_POINT);
-        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_POINT);
+        d->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+        d->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
         d->DrawPrimitiveUP(D3DPT_TRIANGLELIST, (UINT)(v9.size() / 3), v9.data(), sizeof(D3D9Vert));
         stateBlock->Apply();
     }

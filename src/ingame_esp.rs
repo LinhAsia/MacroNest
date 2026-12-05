@@ -47,7 +47,7 @@ unsafe extern "system" {
 }
 
 pub const INGAME_MAGIC: u32 = 0x4749_4E4D;
-pub const INGAME_VERSION: u32 = 3;
+pub const INGAME_VERSION: u32 = 4;
 pub const MAX_INGAME_PRESETS: usize = 8;
 pub const MAX_INGAME_SHAPES: usize = 512;
 pub const MAX_INGAME_TEXT: usize = 64;
@@ -275,10 +275,11 @@ fn inject_dll_blocking(pid: u32, dll_path: &Path) -> Result<(), String> {
     if matches!(crate::memory_debugger::debugger::process_pointer_width(pid), Ok(4)) {
         return Err("32-bit target not supported for 64-bit hook".to_owned());
     }
+    let fallback_dll = ingame_dll_filename();
     let dll_name = dll_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("mn_ingame_esp64_v3.dll");
+        .unwrap_or(&fallback_dll);
     if is_module_loaded(pid, dll_name) {
         return Ok(());
     }
@@ -400,6 +401,9 @@ impl InGameEspSession {
 
     pub fn open_or_create(pid: u32) -> Result<Self, String> {
         Self::signal_legacy_mapping_unload(&format!("Local\\MacroNest_InGameEsp_{pid}"));
+        for old_v in 2..INGAME_VERSION {
+            Self::signal_legacy_mapping_unload(&format!("Local\\MacroNest_InGameEsp_v{old_v}_{pid}"));
+        }
         let name = to_wide_nul(&format!("Local\\MacroNest_InGameEsp_v{INGAME_VERSION}_{pid}"));
         unsafe {
             let mut sd = SECURITY_DESCRIPTOR::default();
