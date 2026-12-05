@@ -96,6 +96,10 @@ fn default_selected_permutation() -> usize {
     1
 }
 
+fn default_distance_font_size() -> f32 {
+    14.0
+}
+
 fn default_entity_stride_level() -> u32 {
     1
 }
@@ -298,6 +302,8 @@ pub struct EspPreset {
     #[serde(default)]
     pub clamp_offscreen_tracer: bool,
     pub show_distance: bool,
+    #[serde(default = "default_distance_font_size")]
+    pub distance_font_size: f32,
     pub debug_mode: bool,
     #[serde(default)]
     pub probe_base_addresses: Vec<usize>,
@@ -454,6 +460,7 @@ impl EspPreset {
             tracer_from_top: false,
             clamp_offscreen_tracer: false,
             show_distance: false,
+            distance_font_size: 14.0,
             debug_mode: false,
             probe_base_addresses: Vec::new(),
             permutation_debug_mode: false,
@@ -2192,6 +2199,7 @@ mod tests {
         object.remove("text_offset_x");
         object.remove("text_offset_y");
         object.remove("text_font_size");
+        object.remove("distance_font_size");
         object.remove("text_opacity");
         object.remove("scale_with_distance");
         object.remove("distance_reference");
@@ -2220,6 +2228,7 @@ mod tests {
         assert_eq!(preset.text_offset_x, 0.0);
         assert_eq!(preset.text_offset_y, 0.0);
         assert_eq!(preset.text_font_size, 18.0);
+        assert_eq!(preset.distance_font_size, 14.0);
         assert_eq!(preset.text_opacity, 1.0);
         assert!(!preset.scale_with_distance);
         assert_eq!(preset.distance_reference, 100.0);

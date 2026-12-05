@@ -16,6 +16,7 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=assets/bin/nvenc_d3d11.dll");
     println!("cargo:rerun-if-changed=assets/bin/WinDivert64.dll");
     println!("cargo:rerun-if-changed=assets/bin/WinDivert64.sys");
+    println!("cargo:rerun-if-changed=assets/bin/mn_ingame_esp64.dll");
     let build_tag = normalize_version_tag(&env::var("CARGO_PKG_VERSION").unwrap_or_default());
     if !build_tag.is_empty() {
         println!("cargo:rustc-env=MACRONEST_BUILD_TAG={build_tag}");

@@ -1729,6 +1729,15 @@ impl CrosshairApp {
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.checkbox(&mut preset.show_distance, "Show distance");
+                                    if preset.show_distance {
+                                        ui.label("Text size:");
+                                        ui.add(
+                                            DragValue::new(&mut preset.distance_font_size)
+                                                .speed(0.5)
+                                                .range(8.0..=128.0)
+                                                .suffix(" px"),
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                     ui.label("Update:");
                                     ui.add(DragValue::new(&mut preset.update_interval_ms).speed(1.0).range(1..=1000).suffix(" ms"));

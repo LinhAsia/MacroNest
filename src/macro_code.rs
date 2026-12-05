@@ -1111,6 +1111,7 @@ mod tests {
         esp_preset.show_tracer = true;
         esp_preset.tracer_from_top = true;
         esp_preset.show_distance = true;
+        esp_preset.distance_font_size = 24.0;
         esp_preset.marker = crate::model::EspMarkerKind::Box;
         esp_preset.box_width = 50.0;
         esp_preset.box_height = 100.0;
@@ -1158,6 +1159,7 @@ mod tests {
         assert!(restored.show_tracer);
         assert!(restored.tracer_from_top);
         assert!(restored.show_distance);
+        assert_eq!(restored.distance_font_size, 24.0);
         assert_eq!(restored.marker, crate::model::EspMarkerKind::Box);
         assert_eq!(restored.box_width, 50.0);
         assert_eq!(restored.box_height, 100.0);

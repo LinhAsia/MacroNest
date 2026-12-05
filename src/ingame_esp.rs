@@ -47,7 +47,7 @@ unsafe extern "system" {
 }
 
 pub const INGAME_MAGIC: u32 = 0x4749_4E4D;
-pub const INGAME_VERSION: u32 = 4;
+pub const INGAME_VERSION: u32 = 5;
 pub const MAX_INGAME_PRESETS: usize = 8;
 pub const MAX_INGAME_SHAPES: usize = 512;
 pub const MAX_INGAME_TEXT: usize = 64;
@@ -124,7 +124,7 @@ pub struct InGamePresetSpec {
     pub world_box_width: f32,
     pub world_box_height: f32,
     pub world_box_depth: f32,
-    pub _pad_box: u32,
+    pub distance_font_size: f32,
     pub thickness: f32,
     pub text_font_size: f32,
     pub text_offset_x: f32,

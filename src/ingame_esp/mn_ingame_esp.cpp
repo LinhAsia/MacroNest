@@ -1086,7 +1086,8 @@ static void BuildFrameVertices(const InGameEspShared& snap, int vpW, int vpH, in
             if (p.show_distance && hasCam) {
                 char distBuf[32];
                 _snprintf_s(distBuf, sizeof(distBuf), _TRUNCATE, "%dm", (int)roundf(dist));
-                PushText(px, markerBottom + 10.0f, 13.0f, distBuf, col, shadowCol, invW, invH, ndc);
+                float dfsz = p.distance_font_size >= 6.0f ? p.distance_font_size : 14.0f;
+                PushText(px, markerBottom + 10.0f, dfsz, distBuf, col, shadowCol, invW, invH, ndc);
             }
         }
     }

@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 static const uint32_t INGAME_MAGIC = 0x47494E4Du; // 'MNIG'
-static const uint32_t INGAME_VERSION = 4u;
+static const uint32_t INGAME_VERSION = 5u;
 static const uint32_t MAX_INGAME_PRESETS = 8u;
 static const uint32_t MAX_INGAME_SHAPES = 512u;
 static const uint32_t MAX_INGAME_TEXT = 64u;
@@ -78,7 +78,7 @@ struct InGamePresetSpec {
     float world_box_width;
     float world_box_height;
     float world_box_depth;
-    uint32_t _pad_box;
+    float distance_font_size;
     float thickness;
     float text_font_size;
     float text_offset_x;

@@ -27572,7 +27572,7 @@ mod windows_overlay {
             world_box_width: preset.world_box_width,
             world_box_height: preset.world_box_height,
             world_box_depth: preset.world_box_depth,
-            _pad_box: 0,
+            distance_font_size: preset.distance_font_size,
             thickness: preset.thickness,
             text_font_size: preset.text_font_size,
             text_offset_x: preset.text_offset_x,
@@ -29215,13 +29215,14 @@ mod windows_overlay {
                 marker_scale,
                 thickness,
             );
+            let font_size = preset.distance_font_size.round().clamp(8.0, 128.0) as i32;
             let text = format!("{distance:.1}");
             shapes.push(GeometryRenderShape {
-                bounds: geometry_label_bounds(dist_x, dist_y, 14, &text, 0.0),
+                bounds: geometry_label_bounds(dist_x, dist_y, font_size, &text, 0.0),
                 draw: GeometryRenderDraw::Label(GeometryRenderText {
                     x: dist_x,
                     y: dist_y,
-                    font_size: 14,
+                    font_size,
                     color,
                     rotation_deg: 0.0,
                     text,
