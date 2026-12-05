@@ -452,6 +452,44 @@ pub fn build_runtime_macro_groups(state: &AppState) -> Vec<MacroGroup> {
     macro_groups
 }
 
+impl CrosshairApp {
+    /// Applies runtime-toggled preset/step enabled flags without clobbering concurrent UI edits or folder-level group enable flags.
+    fn merge_runtime_macro_enable_states(
+        ui_groups: &mut [MacroGroup],
+        runtime_groups: &[MacroGroup],
+    ) {
+        let mut runtime_presets = HashMap::new();
+        for group in runtime_groups {
+            for preset in &group.presets {
+                runtime_presets.insert(preset.id, preset);
+            }
+        }
+        for group in ui_groups {
+            for preset in &mut group.presets {
+                let Some(runtime_preset) = runtime_presets.get(&preset.id) else {
+                    continue;
+                };
+                preset.enabled = runtime_preset.enabled;
+                if preset.hold_stop_step.action == runtime_preset.hold_stop_step.action {
+                    preset.hold_stop_step.enabled = runtime_preset.hold_stop_step.enabled;
+                }
+                if preset.press_stop_step.action == runtime_preset.press_stop_step.action {
+                    preset.press_stop_step.enabled = runtime_preset.press_stop_step.enabled;
+                }
+                if preset.steps.len() == runtime_preset.steps.len() {
+                    for (ui_step, runtime_step) in
+                        preset.steps.iter_mut().zip(runtime_preset.steps.iter())
+                    {
+                        if ui_step.action == runtime_step.action {
+                            ui_step.enabled = runtime_step.enabled;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum PopupBlobKind {
     AlreadyRunning,
@@ -18540,7 +18578,7 @@ impl eframe::App for CrosshairApp {
                     ctx.request_repaint();
                 }
                 UiCommand::SyncMacroGroups(groups, status) => {
-                    self.state.macro_groups = groups;
+                    Self::merge_runtime_macro_enable_states(&mut self.state.macro_groups, &groups);
                     self.persist();
                     self.status = status;
                 }
@@ -21514,6 +21552,43 @@ mod tests {
                 "Tiny".to_owned(),
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn merge_runtime_macro_enable_states_preserves_ui_trigger_macro_edits() {
+        use crate::model::{MacroAction, MacroGroup, MacroPreset, MacroStep};
+        let mut trigger_step = MacroStep::default();
+        trigger_step.action = MacroAction::TriggerMacroPreset;
+        trigger_step.trigger_macro_group_id = Some(496);
+        trigger_step.key = "1882".to_string();
+
+        let mut ui_group = MacroGroup::default();
+        ui_group.id = 496;
+        ui_group.enabled = true;
+        ui_group.presets = vec![MacroPreset {
+            id: 1883,
+            enabled: true,
+            steps: vec![trigger_step],
+            ..Default::default()
+        }];
+
+        let mut stale_runtime_group = ui_group.clone();
+        stale_runtime_group.enabled = false;
+        stale_runtime_group.presets[0].enabled = false;
+        stale_runtime_group.presets[0].steps[0].key.clear();
+        stale_runtime_group.presets[0].steps[0].enabled = false;
+
+        let mut ui_groups = vec![ui_group];
+        CrosshairApp::merge_runtime_macro_enable_states(&mut ui_groups, &[stale_runtime_group]);
+
+        assert!(ui_groups[0].enabled);
+        assert!(!ui_groups[0].presets[0].enabled);
+        assert!(!ui_groups[0].presets[0].steps[0].enabled);
+        assert_eq!(ui_groups[0].presets[0].steps[0].key, "1882");
+        assert_eq!(
+            ui_groups[0].presets[0].steps[0].trigger_macro_group_id,
+            Some(496)
         );
     }
 }

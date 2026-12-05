@@ -107,6 +107,7 @@ impl CrosshairApp {
         }
         *last_synced = Some(state.clone());
         let _ = overlay_tx.send(command(state));
+        crate::overlay::wake_command_queue();
     }
 
     pub(crate) fn update_synced_state<T>(state: T, last_synced: &mut Option<T>) -> bool
@@ -132,6 +133,7 @@ impl CrosshairApp {
             return;
         }
         let _ = overlay_tx.send(command);
+        crate::overlay::wake_command_queue();
     }
 
     pub(crate) fn sync_overlay_command_with_state_if_changed<T>(
@@ -146,6 +148,7 @@ impl CrosshairApp {
             return;
         }
         let _ = overlay_tx.send(command(&state));
+        crate::overlay::wake_command_queue();
     }
 
     pub(crate) fn sync_macro_presets(&mut self) {

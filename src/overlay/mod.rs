@@ -4805,6 +4805,7 @@ mod windows_overlay {
             WM_TIMER => {
                 if let Some(runtime) = runtime_mut(hwnd) {
                     if wparam.0 == FOCUS_TRIGGER_TIMER_ID {
+                        process_pending_commands(hwnd, runtime);
                         if !process_pending_window_focus_trigger() {
                             let _ = KillTimer(Some(hwnd), FOCUS_TRIGGER_TIMER_ID);
                         }
@@ -4885,6 +4886,7 @@ mod windows_overlay {
                 let foreground = GetForegroundWindow();
                 invalidate_runtime_open_window_snapshot();
                 if let Some(runtime) = runtime_mut(hwnd) {
+                    process_pending_commands(hwnd, runtime);
                     update_native_focus_highlight(runtime, foreground);
                     update_focus_mode(runtime, foreground);
                     update_window_opacity(runtime, foreground);
@@ -10617,9 +10619,12 @@ mod windows_overlay {
                         })
                         .collect();
                     let _ = sync_macro_hotkeys(hwnd, runtime);
+                    let stopped_any = !presets_to_stop.is_empty();
                     for preset_id in presets_to_stop {
-                        STOP_REQUESTED_MACRO_PRESETS.lock().insert(preset_id);
-                        deactivate_hold_macro(preset_id);
+                        stop_macro_preset_by_id(preset_id);
+                    }
+                    if stopped_any {
+                        reset_window_focus_dispatch_guard();
                     }
                     let mut newly_enabled = Vec::new();
                     for (&preset_id, &is_enabled) in &next_enabled {
@@ -10644,9 +10649,12 @@ mod windows_overlay {
                             hook_state.active_macro_folder_scope,
                         )
                     };
+                    let stopped_any = !preset_ids_to_stop.is_empty();
                     for preset_id in preset_ids_to_stop {
-                        STOP_REQUESTED_MACRO_PRESETS.lock().insert(preset_id);
-                        deactivate_hold_macro(preset_id);
+                        stop_macro_preset_by_id(preset_id);
+                    }
+                    if stopped_any {
+                        reset_window_focus_dispatch_guard();
                     }
                 }
 
@@ -30222,7 +30230,7 @@ mod windows_overlay {
         window_preset::focus_window_for_preset(preset)
     }
 
-    fn macro_stop_requested(preset_id: u32, stop_immediately_on_retrigger: bool) -> bool {
+    pub(super) fn macro_stop_requested(preset_id: u32, stop_immediately_on_retrigger: bool) -> bool {
         if FORCE_STOP_REQUESTED_MACRO_PRESETS
             .lock()
             .contains(&preset_id)
@@ -30732,8 +30740,7 @@ mod windows_overlay {
         let mut newly_enabled = Vec::new();
         for (preset_id, enabled) in &applied {
             if !enabled {
-                STOP_REQUESTED_MACRO_PRESETS.lock().insert(*preset_id);
-                deactivate_hold_macro(*preset_id);
+                stop_macro_preset_by_id(*preset_id);
             } else {
                 STOP_REQUESTED_MACRO_PRESETS.lock().remove(preset_id);
                 newly_enabled.push(*preset_id);
@@ -30869,7 +30876,7 @@ mod windows_overlay {
         }
     }
 
-    fn stop_macro_preset_by_id(preset_id: u32) {
+    pub(super) fn stop_macro_preset_by_id(preset_id: u32) {
         FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().insert(preset_id);
         restore_memory_patches_for_preset(preset_id);
         let is_active_hold = {
@@ -42643,8 +42650,16 @@ mod windows_overlay {
             let hook_state = HOOK_STATE.lock();
             let mut ids = Vec::new();
             for group in &hook_state.macro_groups {
+                let group_active = hook_state.macros_master_enabled
+                    && group.enabled
+                    && macro_group_scope_matches(group, hook_state.active_macro_folder_scope)
+                    && macro_target_matches(group);
                 for preset in &group.presets {
                     if preset.trigger_mode == MacroTriggerMode::WindowFocus {
+                        if !group_active || !preset.enabled {
+                            ids.push(preset.id);
+                            continue;
+                        }
                         let target_title = preset
                             .event_target_window_title
                             .as_deref()
@@ -46033,6 +46048,23 @@ mod tests {
         assert!(!STOP_REQUESTED_MACRO_PRESETS.lock().contains(&preset_id));
         assert!(!FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().contains(&preset_id));
         assert!(!HOOK_STATE.lock().stop_ignore_keys.contains_key(&preset_id));
+    }
+
+    #[test]
+    fn stop_macro_preset_by_id_stops_window_focus_without_immediate_retrigger_flag() {
+        use super::windows_overlay::{
+            FORCE_STOP_REQUESTED_MACRO_PRESETS, STOP_REQUESTED_MACRO_PRESETS,
+            macro_stop_requested, stop_macro_preset_by_id,
+        };
+        let preset_id = 987_655u32;
+        STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset_id);
+        FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset_id);
+
+        stop_macro_preset_by_id(preset_id);
+
+        assert!(macro_stop_requested(preset_id, false));
+        STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset_id);
+        FORCE_STOP_REQUESTED_MACRO_PRESETS.lock().remove(&preset_id);
     }
 
     #[test]

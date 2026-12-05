@@ -8242,12 +8242,25 @@ impl CrosshairApp {
                     let current_folder_id = self.state.macro_groups[group_index].folder_id;
                     let all_groups_for_trigger: Vec<(u32, String, Vec<(u32, String)>)> =
                         if group_has_expanded_preset && !all_groups.is_empty() {
+                            let referenced_group_ids: Vec<u32> = self.state.macro_groups[group_index]
+                                .presets
+                                .iter()
+                                .filter(|p| !p.collapsed)
+                                .flat_map(|p| {
+                                    std::iter::once(&*p.hold_stop_step)
+                                        .chain(std::iter::once(&*p.press_stop_step))
+                                        .chain(p.steps.iter())
+                                })
+                                .filter_map(|s| s.trigger_macro_group_id)
+                                .collect();
                             self.state
                                 .macro_groups
                                 .iter()
                                 .enumerate()
                                 .filter(|(_, g)| {
-                                    g.folder_id == current_folder_id && !g.presets.is_empty()
+                                    !g.presets.is_empty()
+                                        && (g.folder_id == current_folder_id
+                                            || referenced_group_ids.contains(&g.id))
                                 })
                                 .filter_map(|(idx, _)| all_groups.get(idx).cloned())
                                 .collect()
@@ -9994,9 +10007,11 @@ impl CrosshairApp {
                                                         .unwrap_or_default();
                                                     let mut selected_ids =
                                                         Self::parse_macro_preset_toggle_ids(&step.key);
-                                                    selected_ids.retain(|id| {
-                                                        trig_presets.iter().any(|(preset_id, _)| preset_id == id)
-                                                    });
+                                                    if !trig_presets.is_empty() {
+                                                        selected_ids.retain(|id| {
+                                                            trig_presets.iter().any(|(preset_id, _)| preset_id == id)
+                                                        });
+                                                    }
                                                     let selected_label = Self::macro_preset_toggle_summary(
                                                         &trig_presets,
                                                         &selected_ids,
@@ -15352,9 +15367,11 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
                                                         .unwrap_or_default();
                                                     let mut selected_ids =
                                                         Self::parse_macro_preset_toggle_ids(&step.key);
-                                                    selected_ids.retain(|id| {
-                                                        trig_presets.iter().any(|(preset_id, _)| preset_id == id)
-                                                    });
+                                                    if !trig_presets.is_empty() {
+                                                        selected_ids.retain(|id| {
+                                                            trig_presets.iter().any(|(preset_id, _)| preset_id == id)
+                                                        });
+                                                    }
                                                     let selected_label = Self::macro_preset_toggle_summary(
                                                         &trig_presets,
                                                         &selected_ids,
@@ -22639,15 +22656,17 @@ if preset.trigger_mode == MacroTriggerMode::Press && preset.stop_on_retrigger_im
             .map(|(_, _, gpresets)| gpresets.clone())
             .unwrap_or_default();
         let mut selected_ids = Self::parse_macro_trigger_preset_ids(&step.key);
-        let original_len = selected_ids.len();
-        selected_ids.retain(|id| trig_presets.iter().any(|(preset_id, _)| preset_id == id));
-        if selected_ids.len() != original_len {
-            step.key = selected_ids
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            *live_sync = true;
+        if !trig_presets.is_empty() {
+            let original_len = selected_ids.len();
+            selected_ids.retain(|id| trig_presets.iter().any(|(preset_id, _)| preset_id == id));
+            if selected_ids.len() != original_len {
+                step.key = selected_ids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                *live_sync = true;
+            }
         }
         let selected_label = if selected_ids.is_empty() {
             Self::tr_lang(language, "Select macros", "Select macros").to_owned()
@@ -27164,6 +27183,181 @@ movups [rcx+00000088],xmm0
         );
         assert_eq!(ranked.first().map(String::as_str), Some("found"));
         assert!(ranked.contains(&"found".to_string()));
+    }
+
+    #[test]
+    fn trigger_macro_target_editor_retains_checkbox_selection_across_frames() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        let mut step = MacroStep::default();
+        step.action = MacroAction::TriggerMacroPreset;
+        let all_groups_for_trigger = vec![(
+            496,
+            "COC ZOBO MAX-BOSS AUTO-LOCK (1-SHOT PIERCE)".to_string(),
+            vec![
+                (1881, "F1".to_string()),
+                (1882, "F2".to_string()),
+                (1883, "Focus: Android 3".to_string()),
+            ],
+        )];
+        let warnings = vec![(1881, false), (1882, false), (1883, false)];
+
+        let mut select_pos = egui::Pos2::ZERO;
+        let frame1 = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let mut live_sync = false;
+                    let salt = (496u32, 1883u32, 1usize, "trigger-macro-editor");
+                    CrosshairApp::render_trigger_macro_target_editor(
+                        ui,
+                        crate::model::UiLanguage::English,
+                        salt,
+                        &mut step,
+                        496,
+                        &all_groups_for_trigger,
+                        &warnings,
+                        &mut live_sync,
+                    );
+                });
+            });
+        });
+        for shape in &frame1.shapes {
+            if let eframe::epaint::Shape::Text(t) = &shape.shape
+                && t.galley.text().contains("Select macros")
+            {
+                select_pos = t.pos + egui::vec2(20.0, 6.0);
+            }
+        }
+        assert_ne!(select_pos, egui::Pos2::ZERO);
+
+        for events in [
+            vec![
+                egui::Event::PointerMoved(select_pos),
+                egui::Event::PointerButton {
+                    pos: select_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![
+                egui::Event::PointerMoved(select_pos),
+                egui::Event::PointerButton {
+                    pos: select_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut live_sync = false;
+                            CrosshairApp::render_trigger_macro_target_editor(
+                                ui,
+                                crate::model::UiLanguage::English,
+                                (496u32, 1883u32, 1usize, "trigger-macro-editor"),
+                                &mut step,
+                                496,
+                                &all_groups_for_trigger,
+                                &warnings,
+                                &mut live_sync,
+                            );
+                        });
+                    });
+                },
+            );
+        }
+
+        let popup_frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let mut live_sync = false;
+                    CrosshairApp::render_trigger_macro_target_editor(
+                        ui,
+                        crate::model::UiLanguage::English,
+                        (496u32, 1883u32, 1usize, "trigger-macro-editor"),
+                        &mut step,
+                        496,
+                        &all_groups_for_trigger,
+                        &warnings,
+                        &mut live_sync,
+                    );
+                });
+            });
+        });
+        let mut f2_pos = egui::Pos2::ZERO;
+        for shape in &popup_frame.shapes {
+            if let eframe::epaint::Shape::Text(t) = &shape.shape
+                && t.galley.text() == "F2"
+            {
+                f2_pos = t.pos + egui::vec2(20.0, 6.0);
+            }
+        }
+        assert_ne!(f2_pos, egui::Pos2::ZERO);
+
+        let mut synced = false;
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(f2_pos),
+                        egui::Event::PointerButton {
+                            pos: f2_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            CrosshairApp::render_trigger_macro_target_editor(
+                                ui,
+                                crate::model::UiLanguage::English,
+                                (496u32, 1883u32, 1usize, "trigger-macro-editor"),
+                                &mut step,
+                                496,
+                                &all_groups_for_trigger,
+                                &warnings,
+                                &mut synced,
+                            );
+                        });
+                    });
+                },
+            );
+        }
+        assert!(synced);
+        assert_eq!(step.key, "1882");
+
+        // Rendering temporarily without trigger options must not wipe step.key
+        let mut empty_sync = false;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    CrosshairApp::render_trigger_macro_target_editor(
+                        ui,
+                        crate::model::UiLanguage::English,
+                        (496u32, 1883u32, 1usize, "trigger-macro-editor"),
+                        &mut step,
+                        496,
+                        &[],
+                        &warnings,
+                        &mut empty_sync,
+                    );
+                });
+            });
+        });
+        assert_eq!(step.key, "1882");
+        assert!(!empty_sync);
     }
 }
 
