@@ -26922,6 +26922,12 @@ mod windows_overlay {
                 return Ok(val);
             }
 
+            if let Some((ptr_target, path_segs)) = parse_cpython_target(expr) {
+                return read_cpython_value(pid, &ptr_target, &path_segs)
+                    .map(|val| val as f32)
+                    .ok_or_else(|| "cpython target could not be resolved".to_owned());
+            }
+
             let is_address_like = expr.starts_with('@')
                 || expr.contains('{')
                 || expr.contains('[')
@@ -34967,6 +34973,14 @@ mod windows_overlay {
             TEXT_VARIABLES.lock().remove(target_var);
             return;
         }
+        if let Some((ptr_target, path_segs)) = parse_cpython_target(&raw_key) {
+            let value = target_pid
+                .and_then(|pid| read_cpython_value(pid, &ptr_target, &path_segs))
+                .unwrap_or(0.0);
+            set_variable_value(target_var, value);
+            TEXT_VARIABLES.lock().remove(target_var);
+            return;
+        }
         let is_tracked_alias = raw_key.trim().starts_with('@');
         let value =
             resolve_memory_action_target(target_pid, &raw_key, true).and_then(|(pid, address)| {
@@ -35843,6 +35857,497 @@ mod windows_overlay {
         parse_android_pointer_target(&ptr_target)?;
         let segs = split_lua_path_segments(lua_path)?;
         Some((ptr_target, segs))
+    }
+
+    /// Parses `CPython::<module+offset [ptrs]> | <module.attr[filter]#0.pos.x>` (read-only).
+    pub(crate) fn parse_cpython_target(text: &str) -> Option<(String, Vec<String>)> {
+        let trimmed = text.trim();
+        let rest = if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("cpython:") {
+            trimmed[8..].strip_prefix(':')?
+        } else {
+            return None;
+        };
+        let (ptr_part, py_path) = rest.split_once('|')?;
+        let ptr_target = ptr_part.trim().to_string();
+        if ptr_target.is_empty() {
+            return None;
+        }
+        let raw_segs = split_lua_path_segments(py_path)?;
+        let mut segs = Vec::with_capacity(raw_segs.len() + 2);
+        for seg in raw_segs {
+            if !seg.starts_with('[')
+                && let Some(idx) = seg.find('[')
+            {
+                let head = seg[..idx].trim();
+                let tail = seg[idx..].trim();
+                if !head.is_empty() {
+                    segs.push(head.to_string());
+                }
+                if !tail.is_empty() {
+                    segs.push(tail.to_string());
+                }
+            } else {
+                segs.push(seg);
+            }
+        }
+        (!segs.is_empty()).then_some((ptr_target, segs))
+    }
+
+    #[derive(Clone, Copy)]
+    struct CachedPyDictSlot {
+        kp_addr: usize,
+        expected_kp: usize,
+        vp_addr: usize,
+    }
+
+    static CPYTHON_DICT_KEY_CACHE: Lazy<Mutex<HashMap<(u32, usize, i64, String), CachedPyDictSlot>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+    static CPYTHON_FILTER_CACHE: Lazy<Mutex<HashMap<(u32, usize, i64, String), usize>>> =
+        Lazy::new(|| Mutex::new(HashMap::new()));
+
+    fn cpy_valid_ptr(addr: usize) -> bool {
+        (0x10000..0x7FFF_FFFF_FFFF).contains(&addr)
+    }
+
+    fn cpy_read_u64(pid: u32, addr: usize) -> Option<usize> {
+        if !cpy_valid_ptr(addr) {
+            return None;
+        }
+        let b = crate::process_memory::read_memory_bytes(pid, addr, 8).ok()?;
+        let v = u64::from_le_bytes(b.try_into().ok()?) as usize;
+        Some(v)
+    }
+
+    fn cpy_read_i64(pid: u32, addr: usize) -> Option<i64> {
+        if !cpy_valid_ptr(addr) {
+            return None;
+        }
+        let b = crate::process_memory::read_memory_bytes(pid, addr, 8).ok()?;
+        Some(i64::from_le_bytes(b.try_into().ok()?))
+    }
+
+    fn cpy_read_u32(pid: u32, addr: usize) -> Option<u32> {
+        if !cpy_valid_ptr(addr) {
+            return None;
+        }
+        let b = crate::process_memory::read_memory_bytes(pid, addr, 4).ok()?;
+        Some(u32::from_le_bytes(b.try_into().ok()?))
+    }
+
+    fn cpy_read_f32(pid: u32, addr: usize) -> Option<f32> {
+        if !cpy_valid_ptr(addr) {
+            return None;
+        }
+        let b = crate::process_memory::read_memory_bytes(pid, addr, 4).ok()?;
+        let v = f32::from_le_bytes(b.try_into().ok()?);
+        v.is_finite().then_some(v)
+    }
+
+    fn cpy_read_f64(pid: u32, addr: usize) -> Option<f64> {
+        if !cpy_valid_ptr(addr) {
+            return None;
+        }
+        let b = crate::process_memory::read_memory_bytes(pid, addr, 8).ok()?;
+        let v = f64::from_le_bytes(b.try_into().ok()?);
+        v.is_finite().then_some(v)
+    }
+
+    fn cpy_type_name(pid: u32, obj: usize) -> Option<String> {
+        let tp = cpy_read_u64(pid, obj + 8)?;
+        if !cpy_valid_ptr(tp) {
+            return None;
+        }
+        let name_ptr = cpy_read_u64(pid, tp + 0x18)?;
+        if !cpy_valid_ptr(name_ptr) {
+            return None;
+        }
+        let bytes = crate::process_memory::read_memory_bytes(pid, name_ptr, 64).ok()?;
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
+    fn cpy_read_str(pid: u32, obj: usize) -> Option<String> {
+        if !cpy_valid_ptr(obj) {
+            return None;
+        }
+        let hdr = crate::process_memory::read_memory_bytes(pid, obj, 0x28).ok()?;
+        if hdr.len() < 0x28 {
+            return None;
+        }
+        let len = i64::from_le_bytes(hdr[0x10..0x18].try_into().ok()?);
+        if !(0..=4096).contains(&len) {
+            return None;
+        }
+        let len = len as usize;
+        if len == 0 {
+            return Some(String::new());
+        }
+        let state = u32::from_le_bytes(hdr[0x20..0x24].try_into().ok()?);
+        let kind = (state >> 2) & 0x7;
+        let compact = (state >> 5) & 0x1;
+        let ascii = (state >> 6) & 0x1;
+        if compact != 1 {
+            return None;
+        }
+        if ascii == 1 {
+            let data = crate::process_memory::read_memory_bytes(pid, obj + 0x30, len).ok()?;
+            return Some(data.iter().map(|&b| b as char).collect());
+        }
+        match kind {
+            1 => {
+                let data = crate::process_memory::read_memory_bytes(pid, obj + 0x50, len).ok()?;
+                Some(data.iter().map(|&b| b as char).collect())
+            }
+            2 => {
+                let data = crate::process_memory::read_memory_bytes(pid, obj + 0x50, len * 2).ok()?;
+                let units = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]));
+                Some(char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect())
+            }
+            4 => {
+                let data = crate::process_memory::read_memory_bytes(pid, obj + 0x50, len * 4).ok()?;
+                Some(
+                    data.chunks_exact(4)
+                        .map(|c| char::from_u32(u32::from_le_bytes([c[0], c[1], c[2], c[3]])).unwrap_or('\u{FFFD}'))
+                        .collect(),
+                )
+            }
+            _ => None,
+        }
+    }
+
+    fn cpy_read_int(pid: u32, obj: usize) -> Option<i64> {
+        let sz = cpy_read_i64(pid, obj + 0x10)?;
+        if sz == 0 {
+            return Some(0);
+        }
+        let ndigits = sz.unsigned_abs() as usize;
+        if ndigits > 4 {
+            return None;
+        }
+        let raw = crate::process_memory::read_memory_bytes(pid, obj + 0x18, ndigits * 4).ok()?;
+        let mut acc: i128 = 0;
+        for (i, c) in raw.chunks_exact(4).take(ndigits).enumerate() {
+            let d = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i128;
+            acc += d << (30 * i);
+        }
+        let signed = if sz < 0 { -acc } else { acc };
+        i64::try_from(signed).ok()
+    }
+
+    fn cpy_read_scalar_num(pid: u32, obj: usize, tp: &str) -> Option<f64> {
+        match tp {
+            "bool" => Some(if cpy_read_int(pid, obj)? != 0 { 1.0 } else { 0.0 }),
+            "int" => Some(cpy_read_int(pid, obj)? as f64),
+            "float" => cpy_read_f64(pid, obj + 0x10),
+            _ => None,
+        }
+    }
+
+    fn cpy_obj_dict_addr(pid: u32, obj: usize, tp: &str) -> Option<usize> {
+        if tp == "dict" {
+            return Some(obj);
+        }
+        if tp == "module" {
+            return cpy_read_u64(pid, obj + 0x10).filter(|&d| cpy_valid_ptr(d));
+        }
+        let tp_ptr = cpy_read_u64(pid, obj + 8)?;
+        let flags = cpy_read_u32(pid, tp_ptr + 0xA8)?;
+        if (flags & 0x10) == 0 {
+            return None;
+        }
+        let d = cpy_read_u64(pid, obj.checked_sub(0x18)?)?;
+        (cpy_type_name(pid, d).as_deref() == Some("dict")).then_some(d)
+    }
+
+    fn cpy_dict_meta(pid: u32, dict_obj: usize) -> Option<(u8, usize, usize, usize)> {
+        let dobj = crate::process_memory::read_memory_bytes(pid, dict_obj, 0x30).ok()?;
+        if dobj.len() < 0x30 {
+            return None;
+        }
+        let keys = u64::from_le_bytes(dobj[0x20..0x28].try_into().ok()?) as usize;
+        let vals = u64::from_le_bytes(dobj[0x28..0x30].try_into().ok()?) as usize;
+        if !cpy_valid_ptr(keys) {
+            return None;
+        }
+        let hdr = crate::process_memory::read_memory_bytes(pid, keys, 32).ok()?;
+        if hdr.len() < 32 {
+            return None;
+        }
+        let log2_bytes = hdr[9];
+        let kind = hdr[10];
+        let nentries = i64::from_le_bytes(hdr[24..32].try_into().ok()?);
+        if log2_bytes > 18 || !(0..=25_000).contains(&nentries) {
+            return None;
+        }
+        let entries_addr = keys + 32 + (1usize << log2_bytes);
+        Some((kind, nentries as usize, entries_addr, vals))
+    }
+
+    fn cpy_dict_pairs(pid: u32, dict_obj: usize) -> Option<(usize, Vec<(usize, usize, usize, usize)>)> {
+        let (kind, nentries, entries_addr, vals) = cpy_dict_meta(pid, dict_obj)?;
+        if nentries == 0 {
+            return Some((0, Vec::new()));
+        }
+        let mut out = Vec::with_capacity(nentries);
+        match kind {
+            1 => {
+                let raw = crate::process_memory::read_memory_bytes(pid, entries_addr, nentries * 16).ok()?;
+                for (i, c) in raw.chunks_exact(16).enumerate() {
+                    let kp_addr = entries_addr + i * 16;
+                    let vp_addr = kp_addr + 8;
+                    let kp = u64::from_le_bytes(c[0..8].try_into().ok()?) as usize;
+                    let vp = u64::from_le_bytes(c[8..16].try_into().ok()?) as usize;
+                    if cpy_valid_ptr(kp) && cpy_valid_ptr(vp) {
+                        out.push((kp, vp, kp_addr, vp_addr));
+                    }
+                }
+            }
+            0 => {
+                let raw = crate::process_memory::read_memory_bytes(pid, entries_addr, nentries * 24).ok()?;
+                for (i, c) in raw.chunks_exact(24).enumerate() {
+                    let kp_addr = entries_addr + i * 24 + 8;
+                    let vp_addr = kp_addr + 8;
+                    let kp = u64::from_le_bytes(c[8..16].try_into().ok()?) as usize;
+                    let vp = u64::from_le_bytes(c[16..24].try_into().ok()?) as usize;
+                    if cpy_valid_ptr(kp) && cpy_valid_ptr(vp) {
+                        out.push((kp, vp, kp_addr, vp_addr));
+                    }
+                }
+            }
+            2 if cpy_valid_ptr(vals) => {
+                let raw = crate::process_memory::read_memory_bytes(pid, entries_addr, nentries * 16).ok()?;
+                let vraw = crate::process_memory::read_memory_bytes(pid, vals, nentries * 8).ok()?;
+                for (i, (c, vc)) in raw.chunks_exact(16).zip(vraw.chunks_exact(8)).enumerate() {
+                    let kp_addr = entries_addr + i * 16;
+                    let vp_addr = vals + i * 8;
+                    let kp = u64::from_le_bytes(c[0..8].try_into().ok()?) as usize;
+                    let vp = u64::from_le_bytes(vc[0..8].try_into().ok()?) as usize;
+                    if cpy_valid_ptr(kp) && cpy_valid_ptr(vp) {
+                        out.push((kp, vp, kp_addr, vp_addr));
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((nentries, out))
+    }
+
+    fn cpy_dict_lookup(pid: u32, dict_obj: usize, key: &str) -> Option<usize> {
+        let (_, nentries, _, _) = cpy_dict_meta(pid, dict_obj)?;
+        let cache_key = (pid, dict_obj, nentries as i64, key.to_string());
+        if let Some(&slot) = CPYTHON_DICT_KEY_CACHE.lock().get(&cache_key)
+            && cpy_read_u64(pid, slot.kp_addr) == Some(slot.expected_kp)
+            && let Some(vp) = cpy_read_u64(pid, slot.vp_addr)
+            && cpy_valid_ptr(vp)
+        {
+            return Some(vp);
+        }
+        let (_, pairs) = cpy_dict_pairs(pid, dict_obj)?;
+        let want_int = key.parse::<i64>().ok();
+        for (kp, vp, kp_addr, vp_addr) in pairs {
+            let ktp = cpy_type_name(pid, kp);
+            let matched = match ktp.as_deref() {
+                Some("str") => cpy_read_str(pid, kp).as_deref() == Some(key),
+                Some("int") => want_int.is_some() && cpy_read_int(pid, kp) == want_int,
+                _ => false,
+            };
+            if matched {
+                let mut cache = CPYTHON_DICT_KEY_CACHE.lock();
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, CachedPyDictSlot { kp_addr, expected_kp: kp, vp_addr });
+                return Some(vp);
+            }
+        }
+        None
+    }
+
+    fn cpy_matches_predicates(pid: u32, elem: usize, preds: &[(&str, &str)]) -> bool {
+        let Some(elem_tp) = cpy_type_name(pid, elem) else {
+            return false;
+        };
+        let mut dict_cache: Option<usize> = None;
+        for &(attr, want_raw) in preds {
+            let want = want_raw.trim();
+            if attr.eq_ignore_ascii_case("type") {
+                if elem_tp != want {
+                    return false;
+                }
+                continue;
+            }
+            if dict_cache.is_none() {
+                dict_cache = cpy_obj_dict_addr(pid, elem, &elem_tp);
+            }
+            let Some(d) = dict_cache else {
+                return false;
+            };
+            let val_obj = cpy_dict_lookup(pid, d, attr);
+            let val_tp = val_obj.and_then(|v| cpy_type_name(pid, v));
+            let want_low = want.to_ascii_lowercase();
+            let ok = match want_low.as_str() {
+                "none" | "null" => val_obj.is_none() || val_tp.as_deref() == Some("NoneType"),
+                "0" | "false" => {
+                    if val_obj.is_none() || val_tp.as_deref() == Some("NoneType") {
+                        true
+                    } else if let (Some(v), Some(tp)) = (val_obj, val_tp.as_deref()) {
+                        cpy_read_scalar_num(pid, v, tp).is_some_and(|n| n == 0.0)
+                    } else {
+                        false
+                    }
+                }
+                "true" => val_obj
+                    .zip(val_tp.as_deref())
+                    .and_then(|(v, tp)| cpy_read_scalar_num(pid, v, tp))
+                    .is_some_and(|n| n != 0.0),
+                _ => {
+                    if let Ok(want_num) = want.parse::<f64>() {
+                        val_obj
+                            .zip(val_tp.as_deref())
+                            .and_then(|(v, tp)| cpy_read_scalar_num(pid, v, tp))
+                            .is_some_and(|n| (n - want_num).abs() < 1e-6)
+                    } else {
+                        val_obj
+                            .filter(|_| val_tp.as_deref() == Some("str"))
+                            .and_then(|v| cpy_read_str(pid, v))
+                            .is_some_and(|s| s == want)
+                    }
+                }
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn cpy_collection_items(pid: u32, obj: usize, tp: &str) -> Option<(i64, Vec<usize>)> {
+        match tp {
+            "dict" => {
+                let (n, pairs) = cpy_dict_pairs(pid, obj)?;
+                Some((n as i64, pairs.into_iter().map(|(_, v, _, _)| v).collect()))
+            }
+            "list" | "tuple" => {
+                let len = cpy_read_i64(pid, obj + 0x10)?;
+                if !(0..=10_000).contains(&len) {
+                    return None;
+                }
+                let arr_ptr = if tp == "list" {
+                    cpy_read_u64(pid, obj + 0x18)?
+                } else {
+                    obj + 0x18
+                };
+                if len == 0 {
+                    return Some((0, Vec::new()));
+                }
+                let raw = crate::process_memory::read_memory_bytes(pid, arr_ptr, (len as usize) * 8).ok()?;
+                let items = raw
+                    .chunks_exact(8)
+                    .map(|c| u64::from_le_bytes(c.try_into().unwrap_or([0; 8])) as usize)
+                    .filter(|&p| cpy_valid_ptr(p))
+                    .collect();
+                Some((len, items))
+            }
+            _ => None,
+        }
+    }
+
+    fn cpy_filter_select(pid: u32, obj: usize, tp: &str, seg: &str) -> Option<usize> {
+        let close = seg.rfind(']')?;
+        let inner = seg[1..close].trim();
+        let idx_str = seg[close + 1..].trim();
+        let target_idx: usize = if let Some(rest) = idx_str.strip_prefix('#') {
+            rest.trim().parse().ok()?
+        } else if idx_str.is_empty() {
+            0
+        } else {
+            return None;
+        };
+        let preds: Vec<(&str, &str)> = inner
+            .split(',')
+            .filter_map(|p| {
+                let (k, v) = p.split_once('=')?;
+                Some((k.trim(), v.trim()))
+            })
+            .collect();
+        if preds.is_empty() {
+            return None;
+        }
+        let col_len = match tp {
+            "dict" => cpy_dict_meta(pid, obj)?.1 as i64,
+            "list" | "tuple" => cpy_read_i64(pid, obj + 0x10)?,
+            _ => return None,
+        };
+        let cache_key = (pid, obj, col_len, seg.to_string());
+        if let Some(&cached) = CPYTHON_FILTER_CACHE.lock().get(&cache_key)
+            && cpy_valid_ptr(cached)
+            && cpy_matches_predicates(pid, cached, &preds)
+        {
+            return Some(cached);
+        }
+        let (_, items) = cpy_collection_items(pid, obj, tp)?;
+        let mut matched = 0usize;
+        for elem in items {
+            if cpy_matches_predicates(pid, elem, &preds) {
+                if matched == target_idx {
+                    let mut cache = CPYTHON_FILTER_CACHE.lock();
+                    if cache.len() >= 256 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, elem);
+                    return Some(elem);
+                }
+                matched += 1;
+            }
+        }
+        None
+    }
+
+    /// Reads a scalar/vector coordinate along a read-only CPython 3.11 path (`ReadProcessMemory`).
+    pub(crate) fn read_cpython_value(
+        pid: u32,
+        ptr_target: &str,
+        path_segs: &[String],
+    ) -> Option<f64> {
+        let (target_pid, root_field_addr) = resolve_memory_action_target(Some(pid), ptr_target, true)?;
+        let mut cur = cpy_read_u64(target_pid, root_field_addr)?;
+        if !cpy_valid_ptr(cur) {
+            return None;
+        }
+        for (idx, seg) in path_segs.iter().enumerate() {
+            let tp = cpy_type_name(target_pid, cur)?;
+            let is_last = idx + 1 == path_segs.len();
+            if is_last && seg == "#len" {
+                return match tp.as_str() {
+                    "dict" => Some(cpy_dict_meta(target_pid, cur)?.1 as f64),
+                    "list" | "tuple" => Some(cpy_read_i64(target_pid, cur + 0x10)? as f64),
+                    _ => None,
+                };
+            }
+            if tp == "math3d.vector" || tp == "vector" {
+                let off = match seg.as_str() {
+                    "x" | "0" => 0x10,
+                    "y" | "1" => 0x14,
+                    "z" | "2" => 0x18,
+                    _ => return None,
+                };
+                return is_last.then(|| cpy_read_f32(target_pid, cur + off).map(f64::from)).flatten();
+            }
+            if seg.starts_with('[') && seg.contains(']') {
+                cur = cpy_filter_select(target_pid, cur, &tp, seg)?;
+                continue;
+            }
+            if tp == "list" || tp == "tuple" {
+                let slot: usize = seg.parse().ok()?;
+                let (_, items) = cpy_collection_items(target_pid, cur, &tp)?;
+                cur = *items.get(slot)?;
+                continue;
+            }
+            let dict_obj = cpy_obj_dict_addr(target_pid, cur, &tp)?;
+            cur = cpy_dict_lookup(target_pid, dict_obj, seg)?;
+        }
+        let final_tp = cpy_type_name(target_pid, cur)?;
+        cpy_read_scalar_num(target_pid, cur, &final_tp)
     }
 
     pub(crate) fn lua54_short_hash(bytes: &[u8], seed: u32) -> u32 {
@@ -46166,6 +46671,60 @@ mod tests {
             "AndroidLua::libigame.so+0xAA4268 [0, 8, 8] | ed.Sys.[unclosed.x",
         )
         .is_none());
+    }
+
+    #[test]
+    fn parse_cpython_target_supports_inline_and_dotted_filters() {
+        use super::windows_overlay::parse_cpython_target;
+
+        let (ptr, segs) = parse_cpython_target(
+            "CPython::neox_engine.dll+0x0A99E028 [378] | game_kernel.g_world_mgr.cur_world.unit_mgr.units[is_civilian=1,is_self=0]#0.position.x",
+        )
+        .expect("parse inline cpython path");
+        assert_eq!(ptr, "neox_engine.dll+0x0A99E028 [378]");
+        assert_eq!(
+            segs,
+            vec![
+                "game_kernel",
+                "g_world_mgr",
+                "cur_world",
+                "unit_mgr",
+                "units",
+                "[is_civilian=1,is_self=0]#0",
+                "position",
+                "x",
+            ]
+        );
+        let (_, segs2) = parse_cpython_target(
+            "CPython::neox_engine.dll+0x0A99E028 [378] | game_kernel.g_world_mgr.cur_world.unit_mgr.units.[is_mary_image=1].position.y",
+        )
+        .expect("parse dotted cpython path");
+        assert_eq!(segs2[5], "[is_mary_image=1]");
+        assert!(parse_cpython_target("CPython:: | a.b").is_none());
+    }
+
+    #[test]
+    fn read_cpython_value_walks_live_pid_if_env_set() {
+        let Ok(pid_str) = std::env::var("MN_LIVE_CPY_PID") else {
+            return;
+        };
+        let pid: u32 = pid_str.trim().parse().expect("valid pid");
+        let (ptr, segs_bq) = super::windows_overlay::parse_cpython_target(
+            "CPython::neox_engine.dll+0x0A99E028 [378] | game_kernel.g_world_mgr.cur_world.unit_mgr.units[is_butcher=1,is_self=1,is_butcher_puppet=0,is_yidhra_puppet=0,out_photo_uid=none].position.x",
+        ).unwrap();
+        let bq_x = super::windows_overlay::read_cpython_value(pid, &ptr, &segs_bq).expect("bq_x");
+        assert!(bq_x.is_finite() && bq_x.abs() > 1.0);
+        let (_, segs_img) = super::windows_overlay::parse_cpython_target(
+            "CPython::neox_engine.dll+0x0A99E028 [378] | game_kernel.g_world_mgr.cur_world.unit_mgr.units[is_mary_image=1].position.y",
+        ).unwrap();
+        let img_y = super::windows_overlay::read_cpython_value(pid, &ptr, &segs_img).expect("img_y");
+        assert!(img_y.is_finite());
+        let (_, segs_civ) = super::windows_overlay::parse_cpython_target(
+            "CPython::neox_engine.dll+0x0A99E028 [378] | game_kernel.g_world_mgr.cur_world.unit_mgr.units[is_civilian=1,is_civilian_puppet=0,is_mary_civilian_image=0,out_photo_uid=none,is_self=0]#0.position.z",
+        ).unwrap();
+        let c0_z = super::windows_overlay::read_cpython_value(pid, &ptr, &segs_civ).expect("civ0_z");
+        assert!(c0_z.is_finite());
+        eprintln!("LIVE CPYTHON OK: bq_x={bq_x:.3} img_y={img_y:.3} civ0_z={c0_z:.3}");
     }
 
     #[test]
