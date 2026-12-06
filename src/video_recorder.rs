@@ -121,7 +121,41 @@ static PREPARED_FFMPEG: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(No
 static VIDEO_EDIT_BUSY: AtomicBool = AtomicBool::new(false);
 static VIDEO_EDIT_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static VIDEO_EDIT_STATUS: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new("Ready".to_owned()));
-const LIBRARY_PLAYBACK_FPS: u64 = 60;
+const LIBRARY_MAX_PLAYBACK_FPS: f64 = 60.0;
+
+struct PlaybackTimerGuard;
+
+impl PlaybackTimerGuard {
+    fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for PlaybackTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedVideoEntry {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct VideoStreamInfo {
+    pub duration_seconds: f64,
+    pub dimensions: Option<(u32, u32)>,
+    pub fps: Option<f64>,
+}
 
 #[derive(Clone)]
 pub struct VideoLibraryPreview {
@@ -147,7 +181,6 @@ pub struct VideoPlaybackSession {
     receiver: Receiver<VideoPlaybackEvent>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-    play: Arc<AtomicBool>,
     ready: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
 }
@@ -164,13 +197,12 @@ impl VideoPlaybackSession {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Some(mut child) = self.child.lock().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Reap the FFmpeg child off the UI thread so scrubbing/stopping never stalls rendering.
+            thread::spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
         }
-    }
-
-    pub fn play(&self) {
-        self.play.store(true, Ordering::Release);
     }
 
     pub fn is_ready(&self) -> bool {
@@ -229,15 +261,15 @@ pub fn edit_progress() -> Option<f32> {
     is_editing().then(|| VIDEO_EDIT_PROGRESS.load(Ordering::Acquire) as f32 / 1000.0)
 }
 
-pub fn recorded_videos(directory: &Path) -> Vec<PathBuf> {
+pub fn recorded_video_entries(directory: &Path) -> Vec<RecordedVideoEntry> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
     };
     let mut videos = entries
         .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let is_video = path.is_file()
                 && path
                     .extension()
                     .and_then(|extension| extension.to_str())
@@ -246,16 +278,80 @@ pub fn recorded_videos(directory: &Path) -> Vec<PathBuf> {
                             extension.to_ascii_lowercase().as_str(),
                             "mp4" | "mkv" | "mov" | "webm" | "avi"
                         )
-                    })
+                    });
+            if !is_video {
+                return None;
+            }
+            let meta = entry.metadata().ok();
+            let size_bytes = meta.as_ref().map_or(0, |m| m.len());
+            let modified = meta
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            Some((modified, RecordedVideoEntry { path, size_bytes }))
         })
         .collect::<Vec<_>>();
-    videos.sort_by_key(|path| {
-        fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(UNIX_EPOCH)
-    });
-    videos.reverse();
-    videos
+    videos.sort_by(|a, b| b.0.cmp(&a.0));
+    videos.into_iter().map(|(_, item)| item).collect()
+}
+
+pub fn parse_ffmpeg_stream_info(text: &str) -> VideoStreamInfo {
+    let duration_seconds = text
+        .split("Duration: ")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|duration| {
+            let mut parts = duration.trim().split(':').map(|p| p.parse::<f64>().ok());
+            Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
+        })
+        .filter(|d| d.is_finite() && *d >= 0.0)
+        .unwrap_or(0.0);
+
+    let mut dimensions = None;
+    let mut fps = None;
+    if let Some(video_line) = text.lines().find(|line| line.contains("Video:")) {
+        for part in video_line.split(',') {
+            let trimmed = part.trim();
+            if dimensions.is_none() {
+                for token in trimmed.split_whitespace() {
+                    if let Some((w_str, h_str)) = token.split_once('x') {
+                        if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                            if (16..=16384).contains(&w) && (16..=16384).contains(&h) {
+                                dimensions = Some((w, h));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if fps.is_none() {
+                if let Some(val_str) = trimmed.strip_suffix("fps").or_else(|| trimmed.strip_suffix("tbr")) {
+                    if let Ok(val) = val_str.trim().parse::<f64>() {
+                        if val.is_finite() && val >= 1.0 && val <= 240.0 {
+                            fps = Some(val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    VideoStreamInfo {
+        duration_seconds,
+        dimensions,
+        fps,
+    }
+}
+
+fn probe_video_stream_info(ffmpeg_exe: &Path, video_path: &Path) -> VideoStreamInfo {
+    let Ok(output) = Command::new(ffmpeg_exe)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .args(["-hide_banner", "-i"])
+        .arg(video_path)
+        .output()
+    else {
+        return VideoStreamInfo::default();
+    };
+    parse_ffmpeg_stream_info(&String::from_utf8_lossy(&output.stderr))
 }
 
 pub fn inspect_recorded_video(
@@ -269,16 +365,65 @@ pub fn inspect_recorded_video(
     let file_size = fs::metadata(video_path)
         .map_err(|error| format!("Could not read video: {error}"))?
         .len();
-    let duration_seconds = probe_video_duration(ffmpeg_exe, video_path).unwrap_or(0.0);
+    let info = probe_video_stream_info(ffmpeg_exe, video_path);
+    let duration_seconds = info.duration_seconds;
     let preview_at_seconds = preview_at_seconds
         .max(0.0)
         .min((duration_seconds - 0.05).max(0.0));
+
+    if let Some((src_w, src_h)) = info.dimensions {
+        let (pw, ph) = compute_playback_size_capped(src_w, src_h, 560.0);
+        let expected_len = pw * ph * 4;
+        let vf = format!("scale={pw}:{ph}");
+        let output = Command::new(ffmpeg_exe)
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-ss",
+                &format!("{preview_at_seconds:.3}"),
+                "-i",
+            ])
+            .arg(video_path)
+            .args([
+                "-frames:v",
+                "1",
+                "-sws_flags",
+                "fast_bilinear",
+                "-vf",
+                &vf,
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|error| format!("Could not create video preview: {error}"))?;
+        if output.status.success() && output.stdout.len() == expected_len {
+            return Ok(VideoLibraryPreview {
+                duration_seconds,
+                file_size,
+                width: pw as u32,
+                height: ph as u32,
+                rgba: Some(output.stdout),
+            });
+        }
+    }
+
     let output = Command::new(ffmpeg_exe)
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .args([
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "1",
             "-ss",
             &format!("{preview_at_seconds:.3}"),
             "-i",
@@ -287,6 +432,8 @@ pub fn inspect_recorded_video(
         .args([
             "-frames:v",
             "1",
+            "-sws_flags",
+            "fast_bilinear",
             "-vf",
             "scale=560:-2",
             "-f",
@@ -299,17 +446,14 @@ pub fn inspect_recorded_video(
         .stderr(Stdio::null())
         .output()
         .map_err(|error| format!("Could not create video preview: {error}"))?;
-    let rgba = if output.status.success() && !output.stdout.is_empty() {
+    let (width, height, rgba) = if output.status.success() && !output.stdout.is_empty() {
         let image = image::load_from_memory(&output.stdout)
             .map_err(|error| format!("Could not decode video preview: {error}"))?
             .to_rgba8();
-        Some((image.width(), image.height(), image.into_raw()))
+        (image.width(), image.height(), Some(image.into_raw()))
     } else {
         return Err("FFmpeg could not extract a preview frame from this video.".to_owned());
     };
-    let (width, height, rgba) = rgba
-        .map(|(width, height, rgba)| (width, height, Some(rgba)))
-        .unwrap_or((0, 0, None));
     Ok(VideoLibraryPreview {
         duration_seconds,
         file_size,
@@ -329,15 +473,15 @@ pub fn inspect_recorded_video_thumbnail(
     let file_size = fs::metadata(video_path)
         .map_err(|error| format!("Could not read video: {error}"))?
         .len();
-    let duration_seconds = probe_video_duration(ffmpeg_exe, video_path).unwrap_or(0.0);
-    let seek_time = if duration_seconds > 0.3 { "0.100" } else { "0.000" };
     let mut output = Command::new(ffmpeg_exe)
         .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-        .args(["-hide_banner", "-loglevel", "error", "-ss", seek_time, "-i"])
+        .args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-ss", "0.100", "-i"])
         .arg(video_path)
         .args([
             "-frames:v",
             "1",
+            "-sws_flags",
+            "fast_bilinear",
             "-vf",
             "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
             "-f",
@@ -351,14 +495,16 @@ pub fn inspect_recorded_video_thumbnail(
         .output()
         .map_err(|error| format!("Could not create video thumbnail: {error}"))?;
 
-    if (!output.status.success() || output.stdout.len() != 320 * 180 * 4) && seek_time != "0.000" {
+    if !output.status.success() || output.stdout.len() != 320 * 180 * 4 {
         if let Ok(retry) = Command::new(ffmpeg_exe)
             .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-            .args(["-hide_banner", "-loglevel", "error", "-ss", "0.000", "-i"])
+            .args(["-hide_banner", "-loglevel", "error", "-threads", "1", "-ss", "0.000", "-i"])
             .arg(video_path)
             .args([
                 "-frames:v",
                 "1",
+                "-sws_flags",
+                "fast_bilinear",
                 "-vf",
                 "scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2",
                 "-f",
@@ -384,7 +530,7 @@ pub fn inspect_recorded_video_thumbnail(
     };
 
     Ok(VideoLibraryPreview {
-        duration_seconds,
+        duration_seconds: 0.0,
         file_size,
         width: 320,
         height: 180,
@@ -392,16 +538,20 @@ pub fn inspect_recorded_video_thumbnail(
     })
 }
 
-pub fn compute_playback_size(width: u32, height: u32) -> (usize, usize) {
+pub fn compute_playback_size_capped(width: u32, height: u32, max_long_side: f32) -> (usize, usize) {
     let w = width.max(1) as f32;
     let h = height.max(1) as f32;
     let aspect = w / h;
+    let max_dim = max_long_side.max(320.0);
+    let min_dim = (max_dim * 0.5).min(480.0);
     let (pw, ph) = if aspect >= 1.0 {
-        let pw = (720.0 * aspect).clamp(480.0, 960.0);
+        let target_h = (max_dim * 0.75).min(720.0);
+        let pw = (target_h * aspect).clamp(min_dim, max_dim);
         let ph = pw / aspect;
         (pw, ph)
     } else {
-        let ph = (720.0 / aspect).clamp(480.0, 960.0);
+        let target_w = (max_dim * 0.75).min(720.0);
+        let ph = (target_w / aspect).clamp(min_dim, max_dim);
         let pw = ph * aspect;
         (pw, ph)
     };
@@ -416,27 +566,8 @@ pub fn compute_playback_size(width: u32, height: u32) -> (usize, usize) {
     (pw, ph)
 }
 
-pub fn probe_video_dimensions(ffmpeg_exe: &Path, video_path: &Path) -> Option<(u32, u32)> {
-    let output = Command::new(ffmpeg_exe)
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-        .args(["-hide_banner", "-i"])
-        .arg(video_path)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stderr);
-    let video_line = text.lines().find(|line| line.contains("Video:"))?;
-    for part in video_line.split(',') {
-        for token in part.trim().split_whitespace() {
-            if let Some((w_str, h_str)) = token.split_once('x') {
-                if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
-                    if w >= 16 && h >= 16 && w <= 16384 && h <= 16384 {
-                        return Some((w, h));
-                    }
-                }
-            }
-        }
-    }
-    None
+pub fn compute_playback_size(width: u32, height: u32) -> (usize, usize) {
+    compute_playback_size_capped(width, height, 960.0)
 }
 
 pub fn start_video_library_playback(
@@ -444,28 +575,8 @@ pub fn start_video_library_playback(
     video_path: PathBuf,
     start_seconds: f64,
     end_seconds: f64,
-    target_dimensions: Option<(u32, u32)>,
-) -> Result<VideoPlaybackSession, String> {
-    start_video_library_playback_inner(ffmpeg_exe, video_path, start_seconds, end_seconds, target_dimensions, true)
-}
-
-pub fn prepare_video_library_playback(
-    ffmpeg_exe: PathBuf,
-    video_path: PathBuf,
-    start_seconds: f64,
-    end_seconds: f64,
-    target_dimensions: Option<(u32, u32)>,
-) -> Result<VideoPlaybackSession, String> {
-    start_video_library_playback_inner(ffmpeg_exe, video_path, start_seconds, end_seconds, target_dimensions, false)
-}
-
-fn start_video_library_playback_inner(
-    ffmpeg_exe: PathBuf,
-    video_path: PathBuf,
-    start_seconds: f64,
-    end_seconds: f64,
-    target_dimensions: Option<(u32, u32)>,
-    play_immediately: bool,
+    max_long_side: u32,
+    on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<VideoPlaybackSession, String> {
     if !ffmpeg_exe.exists() {
         return Err("FFmpeg is not installed.".to_owned());
@@ -473,46 +584,49 @@ fn start_video_library_playback_inner(
     if !video_path.is_file() {
         return Err("Video file was not found.".to_owned());
     }
-    let (dim_w, dim_h) = target_dimensions
-        .or_else(|| probe_video_dimensions(&ffmpeg_exe, &video_path))
-        .unwrap_or((640, 360));
-    let (playback_w, playback_h) = compute_playback_size(dim_w, dim_h);
     let has_duration_limit = end_seconds > start_seconds;
     let duration = end_seconds - start_seconds;
     let (sender, receiver) = sync_channel(2);
     let stop = Arc::new(AtomicBool::new(false));
     let finished = Arc::new(AtomicBool::new(false));
-    let play = Arc::new(AtomicBool::new(play_immediately));
     let ready = Arc::new(AtomicBool::new(false));
     let child_holder = Arc::new(Mutex::new(None));
     let worker_child = child_holder.clone();
     let worker_stop = stop.clone();
     let worker_finished = finished.clone();
-    let worker_play = play.clone();
     let worker_ready = ready.clone();
     thread::spawn(move || {
+        let _timer_guard = PlaybackTimerGuard::new();
         let result = (|| -> Result<(), String> {
+            let stream_info = probe_video_stream_info(&ffmpeg_exe, &video_path);
+            if worker_stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let (dim_w, dim_h) = stream_info.dimensions.unwrap_or((640, 360));
+            let (playback_w, playback_h) =
+                compute_playback_size_capped(dim_w, dim_h, max_long_side.max(320) as f32);
+            let source_fps = stream_info.fps.unwrap_or(LIBRARY_MAX_PLAYBACK_FPS);
+            let playback_fps = source_fps.clamp(1.0, LIBRARY_MAX_PLAYBACK_FPS);
+
             let mut cmd = Command::new(ffmpeg_exe);
-            cmd.creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-probesize",
-                    "64K",
-                    "-analyzeduration",
-                    "0",
-                    "-ss",
-                ])
-                .arg(format!("{:.3}", start_seconds.max(0.0)))
-                .args(["-i"])
-                .arg(video_path);
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+                .args(["-hide_banner", "-loglevel", "error", "-threads", "2"]);
+            if start_seconds > 0.01 {
+                cmd.args(["-ss", &format!("{:.3}", start_seconds.max(0.0))]);
+            }
+            cmd.args(["-i"]).arg(video_path);
             if has_duration_limit {
                 cmd.args(["-t", &format!("{duration:.3}")]);
             }
-            let vf = format!("scale={playback_w}:{playback_h},fps=60");
+            let vf = if source_fps > LIBRARY_MAX_PLAYBACK_FPS + 0.5 {
+                format!("scale={playback_w}:{playback_h},fps=60")
+            } else {
+                format!("scale={playback_w}:{playback_h}")
+            };
             cmd.args([
                 "-an",
+                "-sws_flags",
+                "fast_bilinear",
                 "-vf",
                 &vf,
                 "-pix_fmt",
@@ -536,16 +650,15 @@ fn start_video_library_playback_inner(
             let mut started_at = None;
             loop {
                 if worker_stop.load(Ordering::Acquire) {
-                    if let Some(mut child) = worker_child.lock().take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                    }
                     break;
                 }
                 match stdout.read_exact(&mut frame) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
                     Err(error) => return Err(format!("Could not decode video frame: {error}")),
+                }
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
                 }
                 if frame_index == 0 {
                     worker_ready.store(true, Ordering::Release);
@@ -558,49 +671,44 @@ fn start_video_library_playback_inner(
                         })
                         .is_err()
                     {
-                        if let Some(mut child) = worker_child.lock().take() {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
                         break;
                     }
-                    while !worker_play.load(Ordering::Acquire) {
-                        if worker_stop.load(Ordering::Acquire) {
-                            if let Some(mut child) = worker_child.lock().take() {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                            }
-                            return Ok(());
-                        }
-                        thread::sleep(Duration::from_millis(2));
+                    if let Some(cb) = &on_frame {
+                        cb();
                     }
                     started_at = Some(Instant::now());
                     frame_index = 1;
                     continue;
                 }
-                let due = Duration::from_secs_f64(frame_index as f64 / LIBRARY_PLAYBACK_FPS as f64);
+                let due = Duration::from_secs_f64(frame_index as f64 / playback_fps);
                 if let Some(wait) =
                     due.checked_sub(started_at.unwrap_or_else(Instant::now).elapsed())
                 {
-                    thread::sleep(wait);
+                    if wait > Duration::from_millis(2) {
+                        thread::sleep(wait - Duration::from_millis(1));
+                    }
                 }
                 let event = VideoPlaybackEvent::Frame {
                     rgba: frame.clone(),
                     width: playback_w,
                     height: playback_h,
-                    position_seconds: start_seconds
-                        + frame_index as f64 / LIBRARY_PLAYBACK_FPS as f64,
+                    position_seconds: start_seconds + frame_index as f64 / playback_fps,
                 };
-                if sender.send(event).is_err() {
-                    if let Some(mut child) = worker_child.lock().take() {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                match sender.try_send(event) {
+                    Ok(()) => {
+                        if let Some(cb) = &on_frame {
+                            cb();
+                        }
                     }
-                    break;
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                 }
                 frame_index += 1;
             }
             if let Some(mut child) = worker_child.lock().take() {
+                if worker_stop.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                }
                 let _ = child.wait();
             }
             Ok(())
@@ -609,13 +717,15 @@ fn start_video_library_playback_inner(
             Ok(()) => VideoPlaybackEvent::Finished,
             Err(error) => VideoPlaybackEvent::Error(error),
         });
+        if let Some(cb) = &on_frame {
+            cb();
+        }
         worker_finished.store(true, Ordering::Release);
     });
     Ok(VideoPlaybackSession {
         receiver,
         stop,
         finished,
-        play,
         ready,
         child: child_holder,
     })
@@ -652,42 +762,6 @@ pub fn export_trim_async(
         };
         VIDEO_EDIT_BUSY.store(false, Ordering::Release);
     });
-}
-
-fn probe_video_duration(ffmpeg_exe: &Path, video_path: &Path) -> Option<f64> {
-    let ffprobe_exe = ffmpeg_exe.with_file_name("ffprobe.exe");
-    if ffprobe_exe.exists() {
-        let output = Command::new(ffprobe_exe)
-            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-            ])
-            .arg(video_path)
-            .output()
-            .ok()?;
-        return String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<f64>()
-            .ok();
-    }
-
-    // ponytail: MacroNest's bundled FFmpeg does not include ffprobe, so reuse the
-    // available executable instead of requiring another tool just to read duration.
-    let output = Command::new(ffmpeg_exe)
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
-        .args(["-hide_banner", "-i"])
-        .arg(video_path)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stderr);
-    let duration = text.split("Duration: ").nth(1)?.split(',').next()?.trim();
-    let mut parts = duration.split(':').map(|part| part.parse::<f64>().ok());
-    Some(parts.next()?? * 3600.0 + parts.next()?? * 60.0 + parts.next()??)
 }
 
 fn trim_output_extension(input_path: &Path, target_size_mb: Option<u32>) -> String {
@@ -3130,5 +3204,20 @@ mod tests {
         assert_eq!(comp_out, Path::new("C:\\Videos\\clip_compressed.mp4"));
         assert!(comp_strs.windows(2).any(|w| w == ["-c:v", "libx264"]));
         assert!(comp_strs.windows(2).any(|w| w == ["-movflags", "+faststart"]));
+    }
+
+    #[test]
+    fn test_parse_ffmpeg_stream_info_and_capped_size() {
+        let sample = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Duration: 00:01:23.45, start: 0.000000, bitrate: 8000 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(progressive), 1920x1080 [SAR 1:1 DAR 16:9], 8000 kb/s, 60 fps, 60 tbr, 15360 tbn";
+        let info = parse_ffmpeg_stream_info(sample);
+        assert!((info.duration_seconds - 83.45).abs() < 1e-3);
+        assert_eq!(info.dimensions, Some((1920, 1080)));
+        assert_eq!(info.fps, Some(60.0));
+
+        assert_eq!(compute_playback_size_capped(1920, 1080, 640.0), (640, 360));
+        assert_eq!(compute_playback_size_capped(1080, 1920, 640.0), (360, 640));
     }
 }

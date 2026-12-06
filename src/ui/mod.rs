@@ -966,12 +966,10 @@ pub struct CrosshairApp {
     )>,
     video_library_thumbnail_jobs: HashSet<PathBuf>,
     video_library_playback: Option<crate::video_recorder::VideoPlaybackSession>,
-    video_library_preloaded_playback: Option<(
-        PathBuf,
-        f64,
-        f64,
-        crate::video_recorder::VideoPlaybackSession,
-    )>,
+    video_library_cached_entries: Vec<crate::video_recorder::RecordedVideoEntry>,
+    video_library_cached_dir: Option<PathBuf>,
+    video_library_cached_at: Option<Instant>,
+    video_library_was_editing: bool,
     video_library_playback_path: Option<PathBuf>,
     video_library_playback_position_seconds: f64,
     video_library_pending_preview: Option<(PathBuf, f64)>,
@@ -1356,7 +1354,10 @@ impl CrosshairApp {
             video_library_thumbnail_rx,
             video_library_thumbnail_jobs: HashSet::new(),
             video_library_playback: None,
-            video_library_preloaded_playback: None,
+            video_library_cached_entries: Vec::new(),
+            video_library_cached_dir: None,
+            video_library_cached_at: None,
+            video_library_was_editing: false,
             video_library_playback_path: None,
             video_library_playback_position_seconds: 0.0,
             video_library_pending_preview: None,
@@ -9354,9 +9355,48 @@ impl CrosshairApp {
             self.video_library_playback.is_some() || self.video_library_playback_path.is_some();
         self.video_library_playback = None;
         self.video_library_playback_path = None;
-        self.video_library_preloaded_playback = None;
         if was_playing {
             audio::stop_video_audio_preview();
+        }
+    }
+
+    fn begin_video_library_playback(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        start_seconds: f64,
+        end_seconds: f64,
+    ) {
+        self.stop_video_library_playback();
+        let max_long_side = if self.video_library_preview_maximized { 960 } else { 640 };
+        let repaint_ctx = ctx.clone();
+        let on_frame: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || repaint_ctx.request_repaint());
+        match crate::video_recorder::start_video_library_playback(
+            self.paths.ffmpeg_exe.clone(),
+            path.clone(),
+            start_seconds,
+            end_seconds,
+            max_long_side,
+            Some(on_frame),
+        ) {
+            Ok(playback) => {
+                let start_ms = (start_seconds * 1000.0).round().max(0.0) as u64;
+                let end_ms = if end_seconds > start_seconds {
+                    (end_seconds * 1000.0).round().max(1.0) as u64
+                } else {
+                    0
+                };
+                audio::play_video_audio_preview_async(
+                    path.to_string_lossy().into_owned(),
+                    start_ms,
+                    end_ms,
+                );
+                self.video_library_playback = Some(playback);
+                self.video_library_playback_path = Some(path);
+                self.video_library_playback_position_seconds = start_seconds.max(0.0);
+            }
+            Err(error) => self.status = format!("Could not play video: {error}"),
         }
     }
 
@@ -9389,6 +9429,7 @@ impl CrosshairApp {
         let mut playback_finished = false;
         let mut playback_reached_end = false;
         let mut playback_error = None;
+        let mut latest_frame: Option<(Vec<u8>, usize, usize, f64)> = None;
         if let Some(playback) = &self.video_library_playback {
             while let Some(event) = playback.try_recv() {
                 match event {
@@ -9404,19 +9445,10 @@ impl CrosshairApp {
                             self.video_library_playback_position_seconds =
                                 self.video_library_trim_end_seconds;
                             playback_finished = true;
-                            continue;
+                            latest_frame = None;
+                            break;
                         }
-                        let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                        if let Some(texture) = &mut self.video_library_preview_texture {
-                            texture.set(image, TextureOptions::LINEAR);
-                        } else {
-                            self.video_library_preview_texture = Some(ctx.load_texture(
-                                "video-library-embedded-playback",
-                                image,
-                                TextureOptions::LINEAR,
-                            ));
-                        }
-                        self.video_library_playback_position_seconds = position_seconds;
+                        latest_frame = Some((rgba, width, height, position_seconds));
                     }
                     crate::video_recorder::VideoPlaybackEvent::Finished => {
                         playback_finished = true;
@@ -9429,6 +9461,20 @@ impl CrosshairApp {
                 }
             }
             playback_finished |= playback.is_finished();
+        }
+        // Coalesce queued decoder frames so we convert & upload at most one texture per UI frame.
+        if let Some((rgba, width, height, position_seconds)) = latest_frame {
+            let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+            if let Some(texture) = &mut self.video_library_preview_texture {
+                texture.set(image, TextureOptions::LINEAR);
+            } else {
+                self.video_library_preview_texture = Some(ctx.load_texture(
+                    "video-library-embedded-playback",
+                    image,
+                    TextureOptions::LINEAR,
+                ));
+            }
+            self.video_library_playback_position_seconds = position_seconds;
         }
         if playback_reached_end {
             self.video_library_playback_position_seconds = if self.video_library_trim_end_seconds > 0.0 {
@@ -9443,46 +9489,6 @@ impl CrosshairApp {
         if let Some(error) = playback_error {
             self.status = format!("Could not play video: {error}");
         }
-        let mut prepared_finished = false;
-        let mut prepared_error = None;
-        if let Some((_, _, _, playback)) = &self.video_library_preloaded_playback {
-            while let Some(event) = playback.try_recv() {
-                match event {
-                    crate::video_recorder::VideoPlaybackEvent::Frame {
-                        rgba,
-                        width,
-                        height,
-                        position_seconds,
-                    } => {
-                        let image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                        if let Some(texture) = &mut self.video_library_preview_texture {
-                            texture.set(image, TextureOptions::LINEAR);
-                        } else {
-                            self.video_library_preview_texture = Some(ctx.load_texture(
-                                "video-library-prebuffered-frame",
-                                image,
-                                TextureOptions::LINEAR,
-                            ));
-                        }
-                        self.video_library_playback_position_seconds = position_seconds;
-                    }
-                    crate::video_recorder::VideoPlaybackEvent::Finished => {
-                        prepared_finished = true;
-                    }
-                    crate::video_recorder::VideoPlaybackEvent::Error(error) => {
-                        prepared_error = Some(error);
-                        prepared_finished = true;
-                    }
-                }
-            }
-            prepared_finished |= playback.is_finished();
-        }
-        if prepared_finished {
-            self.video_library_preloaded_playback = None;
-        }
-        if let Some(error) = prepared_error {
-            self.status = format!("Could not prepare video preview: {error}");
-        }
         let delete_result = self
             .video_library_delete_rx
             .as_ref()
@@ -9492,6 +9498,7 @@ impl CrosshairApp {
             match result {
                 Ok(()) => {
                     self.video_library_thumbnails.remove(&path);
+                    self.video_library_cached_at = None;
                     if self.video_library_selected.as_ref() == Some(&path) {
                         self.video_library_selected = None;
                         self.video_library_preview = None;
@@ -9535,16 +9542,11 @@ impl CrosshairApp {
                                 preview.duration_seconds,
                             )
                         };
-                        self.video_library_preview_texture = preview.rgba.as_ref().map(|rgba| {
-                            ctx.load_texture(
-                                format!("video-library-preview-{}", path.display()),
-                                ColorImage::from_rgba_unmultiplied(
-                                    [preview.width as usize, preview.height as usize],
-                                    rgba,
-                                ),
-                                TextureOptions::LINEAR,
-                            )
-                        });
+                        if self.video_library_playback.is_none()
+                            || self.video_library_preview_texture.is_none()
+                        {
+                            self.video_library_preview_texture = texture;
+                        }
                         self.video_library_preview = Some(preview);
                     }
                     self.video_library_preview_rx = None;
@@ -9559,16 +9561,32 @@ impl CrosshairApp {
         }
         if !self.video_library_open {
             self.stop_video_library_playback();
+            self.video_library_cached_at = None;
             return;
         }
         self.render_modal_backdrop(ctx, true);
 
         let output_dir = PathBuf::from(&self.state.quick_video_record_output_dir);
-        let videos = crate::video_recorder::recorded_videos(&output_dir);
+        let editing_now = crate::video_recorder::is_editing();
+        if self.video_library_was_editing && !editing_now {
+            self.video_library_cached_at = None;
+        }
+        self.video_library_was_editing = editing_now;
+        let cache_stale = self.video_library_cached_dir.as_ref() != Some(&output_dir)
+            || self.video_library_cached_at.is_none_or(|t| {
+                self.video_library_playback.is_none() && t.elapsed() >= Duration::from_secs(2)
+            });
+        if cache_stale {
+            self.video_library_cached_entries =
+                crate::video_recorder::recorded_video_entries(&output_dir);
+            self.video_library_cached_dir = Some(output_dir.clone());
+            self.video_library_cached_at = Some(Instant::now());
+        }
+        let videos = self.video_library_cached_entries.clone();
         if self
             .video_library_selected
             .as_ref()
-            .is_some_and(|path| !path.is_file())
+            .is_some_and(|path| !videos.iter().any(|v| &v.path == path))
         {
             self.video_library_selected = None;
             self.video_library_preview = None;
@@ -9801,13 +9819,14 @@ impl CrosshairApp {
                                 .min_col_width(card_width)
                                 .max_col_width(card_width)
                                 .show(ui, |ui| {
-                                for (index, video) in videos.iter().enumerate() {
+                                for (index, video_entry) in videos.iter().enumerate() {
+                                    let video = &video_entry.path;
                                     let thumbnail_size = vec2(
                                         (card_width - 10.0).max(108.0),
                                         ((card_width - 10.0) * 9.0 / 16.0).clamp(72.0, 132.0),
                                     );
                                     let name = video.file_name().and_then(|name| name.to_str()).unwrap_or("video");
-                                    let bytes = fs::metadata(video).map(|metadata| metadata.len()).unwrap_or(0);
+                                    let bytes = video_entry.size_bytes;
                                     let selected = self.video_library_selected.as_ref() == Some(video);
                                     let copied = self
                                         .video_library_copy_feedback
@@ -10033,17 +10052,10 @@ impl CrosshairApp {
                                     .weak(),
                                 );
                             }
-                            let playback_buffering = self
+                            let video_buffering = self
                                 .video_library_playback
                                 .as_ref()
                                 .is_some_and(|playback| !playback.is_ready());
-                            let seek_buffering = self
-                                .video_library_preloaded_playback
-                                .as_ref()
-                                .is_some_and(|(path, _, _, playback)| {
-                                    path == &selected_path && !playback.is_ready()
-                                });
-                            let video_buffering = playback_buffering || seek_buffering;
                             if let Some(preview) = &self.video_library_preview {
                                 let duration = preview.duration_seconds.max(0.1);
                                 self.video_library_trim_end_seconds = self
@@ -10062,23 +10074,7 @@ impl CrosshairApp {
                                 {
                                     self.stop_video_library_playback();
                                 }
-                                if playhead_changed {
-                                    let prepared_still_matches = self
-                                        .video_library_preloaded_playback
-                                        .as_ref()
-                                        .is_some_and(|(path, start, _, playback)| {
-                                            path == &selected_path
-                                                && (*start
-                                                    - self
-                                                        .video_library_playback_position_seconds)
-                                                    .abs()
-                                                    < 0.001
-                                                && !playback.is_finished()
-                                        });
-                                    if !prepared_still_matches {
-                                        self.video_library_preloaded_playback = None;
-                                    }
-                                }
+                                let _ = playhead_changed;
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(6.0, 3.0);
@@ -10229,11 +10225,10 @@ impl CrosshairApp {
         self.video_library_open = open;
         if !open {
             self.stop_video_library_playback();
-            self.video_library_preloaded_playback = None;
+            self.video_library_cached_at = None;
         }
         if let Some(path) = select_video {
             self.stop_video_library_playback();
-            self.video_library_preloaded_playback = None;
             audio::preload_video_audio_preview_async(path.to_string_lossy().into_owned());
             self.video_library_selected = Some(path.clone());
             self.video_library_preview = None;
@@ -10241,41 +10236,20 @@ impl CrosshairApp {
             self.video_library_trim_start_seconds = 0.0;
             self.video_library_trim_end_seconds = 0.0;
             self.video_library_playback_position_seconds = 0.0;
-            let source_mb = fs::metadata(&path)
-                .map(|metadata| metadata.len() as f64 / 1_048_576.0)
+            let source_mb = videos
+                .iter()
+                .find(|v| v.path == path)
+                .map(|v| v.size_bytes as f64 / 1_048_576.0)
                 .unwrap_or(1.0);
             self.video_library_target_size_mb =
                 (source_mb * 0.65).round().clamp(1.0, 2048.0) as u32;
             self.video_library_pending_preview = Some((path.clone(), 0.5));
-
-            // Immediately start playing the selected video
-            let target_dim = self.video_library_preview.as_ref().map(|p| (p.width, p.height));
-            let playback = crate::video_recorder::start_video_library_playback(
-                self.paths.ffmpeg_exe.clone(),
-                path.clone(),
-                0.0,
-                0.0,
-                target_dim,
-            );
-            match playback {
-                Ok(playback) => {
-                    audio::play_video_audio_preview_async(
-                        path.to_string_lossy().into_owned(),
-                        0,
-                        0,
-                    );
-                    self.video_library_playback = Some(playback);
-                    self.video_library_playback_path = Some(path);
-                    self.video_library_playback_position_seconds = 0.0;
-                }
-                Err(error) => self.status = format!("Could not play video: {error}"),
-            }
+            self.begin_video_library_playback(ctx, path, 0.0, 0.0);
         }
         if let Some(path) = toggle_playback {
             if self.video_library_playback_path.as_ref() == Some(&path) {
                 self.stop_video_library_playback();
             } else {
-                self.stop_video_library_playback();
                 let playback_start = if self.video_library_playback_position_seconds
                     >= self.video_library_trim_end_seconds - 0.05
                 {
@@ -10287,74 +10261,14 @@ impl CrosshairApp {
                     )
                 };
                 let playback_end = self.video_library_trim_end_seconds;
-                let prepared = self
-                    .video_library_preloaded_playback
-                    .take()
-                    .filter(|(prepared_path, prepared_start, _, playback)| {
-                        prepared_path == &path
-                            && (*prepared_start - playback_start).abs() < 0.001
-                            && !playback.is_finished()
-                    })
-                    .map(|(_, _, _, playback)| {
-                        playback.play();
-                        playback
-                    });
-                let target_dim = self.video_library_preview.as_ref().map(|p| (p.width, p.height));
-                let playback = prepared.map(Ok).unwrap_or_else(|| {
-                    crate::video_recorder::start_video_library_playback(
-                        self.paths.ffmpeg_exe.clone(),
-                        path.clone(),
-                        playback_start,
-                        playback_end,
-                        target_dim,
-                    )
-                });
-                match playback {
-                    Ok(playback) => {
-                        audio::play_video_audio_preview_async(
-                            path.to_string_lossy().into_owned(),
-                            (playback_start * 1000.0).round().max(0.0) as u64,
-                            (self.video_library_trim_end_seconds * 1000.0)
-                                .round()
-                                .max(1.0) as u64,
-                        );
-                        self.video_library_playback = Some(playback);
-                        self.video_library_playback_path = Some(path);
-                        self.video_library_playback_position_seconds = playback_start;
-                    }
-                    Err(error) => self.status = format!("Could not play video: {error}"),
-                }
+                self.begin_video_library_playback(ctx, path, playback_start, playback_end);
             }
         }
         if replay_from_start {
             if let Some(path) = self.video_library_selected.as_ref().cloned() {
-                self.stop_video_library_playback();
-                self.video_library_preloaded_playback = None;
                 let playback_start = self.video_library_trim_start_seconds;
                 let playback_end = self.video_library_trim_end_seconds;
-                let target_dim = self.video_library_preview.as_ref().map(|p| (p.width, p.height));
-                let playback = crate::video_recorder::start_video_library_playback(
-                    self.paths.ffmpeg_exe.clone(),
-                    path.clone(),
-                    playback_start,
-                    playback_end,
-                    target_dim,
-                );
-                match playback {
-                    Ok(playback) => {
-                        audio::play_video_audio_preview_async(
-                            path.to_string_lossy().into_owned(),
-                            (playback_start * 1000.0).round().max(0.0) as u64,
-                            (self.video_library_trim_end_seconds * 1000.0)
-                                .round()
-                                .max(1.0) as u64,
-                        );
-                        self.video_library_playback = Some(playback);
-                        self.video_library_playback_path = Some(path);
-                        self.video_library_playback_position_seconds = playback_start;
-                    }
-                    Err(error) => self.status = format!("Could not play video: {error}"),
-                }
+                self.begin_video_library_playback(ctx, path, playback_start, playback_end);
             }
         }
         if let Some(path) = reveal_video
@@ -10388,7 +10302,6 @@ impl CrosshairApp {
         }
         if let Some(path) = delete_video {
             self.stop_video_library_playback();
-            self.video_library_preloaded_playback = None;
             let (sender, receiver) = crossbeam_channel::unbounded();
             self.video_library_delete_rx = Some(receiver);
             self.status =
@@ -10415,43 +10328,16 @@ impl CrosshairApp {
                 let _ = sender.send((path, Err(error)));
             });
         }
-        if self.video_library_playback.is_none()
-            && self.video_library_preloaded_playback.is_none()
-            && let (Some(path), Some(preview)) = (
-                self.video_library_selected.as_ref(),
-                self.video_library_preview.as_ref(),
-            )
-        {
-            let start = self.video_library_playback_position_seconds.clamp(
-                self.video_library_trim_start_seconds,
-                self.video_library_trim_end_seconds,
-            );
-            // ponytail: keep the decoder warm through the source duration; trim end is enforced
-            // by the UI so resizing either trim handle does not destroy the playback buffer.
-            let end = preview.duration_seconds;
-            let target_dim = Some((preview.width, preview.height));
-            if end > start
-                && let Ok(playback) = crate::video_recorder::prepare_video_library_playback(
-                    self.paths.ffmpeg_exe.clone(),
-                    path.clone(),
-                    start,
-                    end,
-                    target_dim,
-                )
-            {
-                self.video_library_preloaded_playback = Some((path.clone(), start, end, playback));
-            }
-        }
         while self.video_library_playback.is_none()
-            && self.video_library_thumbnail_jobs.len() < 3
+            && self.video_library_thumbnail_jobs.len() < 2
         {
-            let Some(path) = videos.iter().find(|path| {
-                !self.video_library_thumbnails.contains_key(*path)
-                    && !self.video_library_thumbnail_jobs.contains(*path)
+            let Some(entry) = videos.iter().find(|entry| {
+                !self.video_library_thumbnails.contains_key(&entry.path)
+                    && !self.video_library_thumbnail_jobs.contains(&entry.path)
             }) else {
                 break;
             };
-            let path = path.clone();
+            let path = entry.path.clone();
             self.video_library_thumbnail_jobs.insert(path.clone());
             let sender = self.video_library_thumbnail_tx.clone();
             let ffmpeg_exe = self.paths.ffmpeg_exe.clone();
@@ -10461,9 +10347,8 @@ impl CrosshairApp {
                 let _ = sender.send((path, result));
             });
         }
-        if self.video_library_playback.is_some() || self.video_library_preloaded_playback.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        if self.video_library_playback.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(8));
         } else if self.video_library_preview_rx.is_some()
             || self.video_library_delete_rx.is_some()
             || self
